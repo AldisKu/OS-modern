@@ -1,5 +1,5 @@
 const API = "modernapi.php";
-const APP_VERSION = "72";
+const APP_VERSION = "73";
 // Debug: update/refresh timing. Toggle in browser console: window.DEBUG_UPDATES=false
 window.DEBUG_UPDATES = true;
 function dbgU(...a) { if (window.DEBUG_UPDATES) console.log("[UPD]", new Date().toISOString(), ...a); }
@@ -4397,12 +4397,25 @@ function showReceiptChoicePopup(p, hasCard) {
     else { cbKasse.disabled = false; }
   });
 
+  // Single finalize path shared by the OK button AND a tap outside the dialog
+  // (backdrop). The popup has only an OK action; closing it any other way must
+  // still book the bill — a charged payment must never be lost by a stray tap.
   const okBtn = document.getElementById("rc-ok");
-  okBtn.onclick = guardButton(okBtn, () => finalizeWithReceipts(p, {
-    karte: hasCard && cbKarte.checked,
-    kassenbon: cbKasse.checked,
-    bewirtung: cbBew.checked
-  }));
+  let finalized = false;
+  const doFinalize = () => {
+    if (finalized) return;        // guard against OK + backdrop double-fire
+    finalized = true;
+    els.confirmModal.removeEventListener("click", backdropFinalize);
+    finalizeWithReceipts(p, {
+      karte: hasCard && cbKarte.checked,
+      kassenbon: cbKasse.checked,
+      bewirtung: cbBew.checked
+    });
+  };
+  // Backdrop tap on THIS popup = same as OK (finalize), not a silent close.
+  const backdropFinalize = (e) => { if (e.target === els.confirmModal) doFinalize(); };
+  els.confirmModal.addEventListener("click", backdropFinalize);
+  okBtn.onclick = guardButton(okBtn, doFinalize);
 }
 
 /**
