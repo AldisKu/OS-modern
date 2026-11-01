@@ -1,5 +1,5 @@
 const API = "modernapi.php";
-const APP_VERSION = "73";
+const APP_VERSION = "74";
 // Debug: update/refresh timing. Toggle in browser console: window.DEBUG_UPDATES=false
 window.DEBUG_UPDATES = true;
 function dbgU(...a) { if (window.DEBUG_UPDATES) console.log("[UPD]", new Date().toISOString(), ...a); }
@@ -1927,51 +1927,51 @@ function editCartItem(id) {
     const currentKey = cartKey(item);
     const hasChanges = newKey !== currentKey;
 
+    // Backend requirement: every cart entry MUST be unitamount:1; quantity is
+    // the number of entries (see v34 "Cart Plus/Minus" fix). So when the edit
+    // changes something, we remove `qty` units from the original group and push
+    // `qty` NEW single-unit entries carrying the change — never one entry with
+    // unitamount>1 (that collapsed to a single booked unit on submit).
+    let uidSeq = 0;
+    const makeChangedUnit = () => {
+      const now = Date.now();
+      return {
+        ...item,
+        // numeric, unique per unit (handlers do Number(dataset.cart) + c._id===id)
+        _id: now * 1000 + (uidSeq++),
+        unitamount: 1,
+        option: newNote,
+        togo: togoVal,
+        changedPrice,
+        discountPct,
+        discountName,
+        ts: now
+      };
+    };
+
     if (qty < groupCount) {
-      // reduce original group by qty, create new item for changed subset
+      // reduce original group by qty, create qty new single-unit entries
       let remaining = qty;
       for (let i = 0; i < cart.length && remaining > 0; i++) {
         if (cartKey(cart[i]) !== currentKey) continue;
-        const take = Math.min(remaining, cart[i].unitamount);
-        cart[i].unitamount -= take;
+        const take = Math.min(remaining, Number(cart[i].unitamount || 1));
+        cart[i].unitamount = Number(cart[i].unitamount || 1) - take;
         remaining -= take;
         if (cart[i].unitamount <= 0) {
           cart.splice(i, 1);
           i--;
         }
       }
-      const newItem = {
-        ...item,
-        _id: Date.now(),
-        unitamount: qty,
-        option: newNote,
-        togo: togoVal,
-        changedPrice,
-        discountPct,
-        discountName,
-        ts: Date.now()
-      };
-      cart.unshift(newItem);
+      for (let i = 0; i < qty; i++) cart.unshift(makeChangedUnit());
     } else if (hasChanges) {
-      // replace entire group and move to top
+      // replace entire group with `total` single-unit entries, moved to top
       let total = 0;
       for (let i = cart.length - 1; i >= 0; i--) {
         if (cartKey(cart[i]) !== currentKey) continue;
         total += Number(cart[i].unitamount || 1);
         cart.splice(i, 1);
       }
-      const newItem = {
-        ...item,
-        _id: Date.now(),
-        unitamount: total,
-        option: newNote,
-        togo: togoVal,
-        changedPrice,
-        discountPct,
-        discountName,
-        ts: Date.now()
-      };
-      cart.unshift(newItem);
+      for (let i = 0; i < total; i++) cart.unshift(makeChangedUnit());
     }
     markDisplayActivity();
     state.cartByTable[state.selectedTable.id] = cart;
