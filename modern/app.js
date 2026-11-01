@@ -1,5 +1,5 @@
 const API = "modernapi.php";
-const APP_VERSION = "74";
+const APP_VERSION = "75";
 // Debug: update/refresh timing. Toggle in browser console: window.DEBUG_UPDATES=false
 window.DEBUG_UPDATES = true;
 function dbgU(...a) { if (window.DEBUG_UPDATES) console.log("[UPD]", new Date().toISOString(), ...a); }
@@ -582,10 +582,14 @@ function ensureDeviceId() {
 }
 
 function ensureClientName() {
-  // Use device ID as stable client name for persistent POS identification
-  // This works reliably in both Safari and PWA modes
+  // The broker clientName is the user-chosen "POS-Name" (Lokale Konfiguration)
+  // if set; otherwise it falls back to the stable random device id (POS-xxxx).
+  // This is what the customer display remembers and reconnects to.
   ensureDeviceId();
-  return state.deviceId;
+  const configured = (state.localConfig && typeof state.localConfig.posName === "string")
+    ? state.localConfig.posName.trim()
+    : "";
+  return configured || state.deviceId;
 }
 
 function registerBrokerUnknown() {
@@ -2973,11 +2977,21 @@ function renderTableRecords(res) {
 function openLocalConfigModal() {
   resetConfirmActionsLayout();
   els.confirmTitle.textContent = "Lokale Konfiguration";
+  // Preset the POS-Name field with the current effective client name:
+  // the configured name if set, otherwise the stable random device id (POS-xxxx).
+  const presetPosName = (state.localConfig?.posName || "").trim() || ensureDeviceId();
   els.confirmBody.innerHTML = `
     <label class="toggle">
       <input type="checkbox" id="local-single-extra" ${state.localConfig?.singleExtraImmediate ? "checked" : ""} />
       <span>Ein extra sofort bestellen</span>
     </label>
+    <div class="edit-row" style="margin-top:12px"><b>POS-Name</b></div>
+    <input type="text" id="local-pos-name" value="${escapeHtml(presetPosName)}" maxlength="32"
+           placeholder="z.B. Bar, Kasse1" style="width:100%" />
+    <div class="edit-row" style="opacity:0.7;font-size:0.85em;margin-top:4px">
+      Identifiziert diese Kasse beim Broker/Kundendisplay. Eine Änderung wird
+      beim nächsten Login wirksam.
+    </div>
   `;
   els.confirmActions.innerHTML = `
     <button class="ghost confirm-action" id="local-close">Schließen</button>
@@ -2987,7 +3001,17 @@ function openLocalConfigModal() {
     state.localConfig.singleExtraImmediate = !!e.target.checked;
     saveLocalConfig();
   };
+  const posNameInput = els.confirmBody.querySelector("#local-pos-name");
+  const commitPosName = () => {
+    // Store only. The name is read and sent to the broker at the next login
+    // (registerBrokerClient runs after bootstrap). A changed name therefore
+    // takes effect on the next login — no live re-registration.
+    state.localConfig.posName = (posNameInput.value || "").trim();
+    saveLocalConfig();
+  };
+  posNameInput.onchange = commitPosName;
   els.confirmActions.querySelector("#local-close").onclick = () => {
+    commitPosName();
     els.confirmModal.classList.add("hidden");
   };
 }
@@ -3025,20 +3049,21 @@ function getTableCode(table, mapping) {
 function loadLocalConfig() {
   try {
     const raw = localStorage.getItem("modern_local_config");
-    if (!raw) return { singleExtraImmediate: true, tableLayout: null };
+    if (!raw) return { singleExtraImmediate: true, tableLayout: null, posName: "" };
     const parsed = JSON.parse(raw);
     return {
       singleExtraImmediate: parsed.singleExtraImmediate !== false,
-      tableLayout: parsed.tableLayout || null
+      tableLayout: parsed.tableLayout || null,
+      posName: typeof parsed.posName === "string" ? parsed.posName.trim() : ""
     };
   } catch (_) {
-    return { singleExtraImmediate: true, tableLayout: null };
+    return { singleExtraImmediate: true, tableLayout: null, posName: "" };
   }
 }
 
 function saveLocalConfig() {
   try {
-    localStorage.setItem("modern_local_config", JSON.stringify(state.localConfig || { singleExtraImmediate: true, tableLayout: null }));
+    localStorage.setItem("modern_local_config", JSON.stringify(state.localConfig || { singleExtraImmediate: true, tableLayout: null, posName: "" }));
   } catch (_) {}
 }
 
