@@ -3,7 +3,7 @@
 // Keep this file ES5-compatible (no modules, no async/await, no arrow functions).
 
 (function () {
-  var API = "../php/modernapi.php";
+  var API = "modernapi.php";
 
   var els = {
     pairScreen: document.getElementById("pair-screen"),
