@@ -212,13 +212,15 @@ body {
 }
 
 .display-wrap.mode-paydesk .display-top {
-  -webkit-flex: 3 0 auto;
-  flex: 3 0 auto;
+  -webkit-flex: 3 1 auto;
+  flex: 3 1 auto;
+  min-height: 0;
 }
 
 .display-wrap.mode-paydesk .display-bottom {
-  -webkit-flex: 1 0 auto;
-  flex: 1 0 auto;
+  -webkit-flex: 1 1 auto;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .display-wrap.mode-order .display-top {
@@ -228,6 +230,34 @@ body {
 
 .display-wrap.mode-order .display-bottom {
   display: none;
+}
+
+/* Tip hint — only in cashier (paydesk) mode */
+.display-tip-hint {
+  display: none;
+}
+
+.display-wrap.mode-paydesk .display-tip-hint {
+  display: block;
+  -webkit-flex: 0 0 auto;
+  flex: 0 0 auto;
+  padding: 18px 24px 24px;
+  text-align: center;
+  color: #1a1a1a;
+}
+
+.display-tip-hint-de {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.display-tip-hint-en {
+  margin-top: 10px;
+  font-size: 24px;
+  font-weight: 600;
+  color: #6b5b4d;
+  line-height: 1.25;
 }
 
 .display-qr {
