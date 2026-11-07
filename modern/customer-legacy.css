@@ -1,6 +1,13 @@
 /* Legacy CSS for old Android WebViews (e.g. Android 5.1.1).
    Avoid CSS Grid and backdrop-filter; stick to flex + simple layout. */
 
+@font-face {
+  font-family: "Koblenz";
+  src: url("./Koblenz-Book.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+}
+
 body {
   margin: 0;
   font-family: sans-serif;
@@ -247,14 +254,16 @@ body {
 }
 
 .display-tip-hint-de {
-  font-size: 30px;
+  font-family: "Koblenz", sans-serif;
+  font-size: 60px;
   font-weight: 700;
   line-height: 1.25;
 }
 
 .display-tip-hint-en {
   margin-top: 10px;
-  font-size: 24px;
+  font-family: "Koblenz", sans-serif;
+  font-size: 60px;
   font-weight: 600;
   color: #6b5b4d;
   line-height: 1.25;

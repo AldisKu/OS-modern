@@ -270,14 +270,16 @@ body {
 }
 
 .display-tip-hint-de {
-  font-size: 34px;
+  font-family: "Koblenz", "Avenir Next", "Avenir", "Helvetica Neue", sans-serif;
+  font-size: 68px;
   font-weight: 700;
   line-height: 1.25;
 }
 
 .display-tip-hint-en {
   margin-top: 10px;
-  font-size: 26px;
+  font-family: "Koblenz", "Avenir Next", "Avenir", "Helvetica Neue", sans-serif;
+  font-size: 68px;
   font-weight: 600;
   color: #6b5b4d;
   line-height: 1.25;
