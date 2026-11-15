@@ -327,7 +327,7 @@ function handleDisplayUpdate(msg) {
     els.displayOrderTitle.textContent = "";
     els.displayOrderList.innerHTML = "";
     hideIdle();
-    startIdleTimer();
+    // No idle timer: the POS sends DISPLAY_IDLE when the cart is empty/sent.
     return;
   }
     if (msg.mode === "paydesk") {
@@ -355,7 +355,7 @@ function handleDisplayUpdate(msg) {
       <span class="display-order-item">${i.qty}x ${i.name}</span>
     `).join("");
     hideIdle();
-    startIdleTimer();
+    // No idle timer: cashier bon stays visible until the POS sends DISPLAY_IDLE.
     requestAnimationFrame(() => {
       if (els.displayWrap) {
         const bonList = els.displayBonList;
@@ -411,16 +411,6 @@ function showIdle() {
 
 function hideIdle() {
   els.displayIdle.classList.add("hidden");
-}
-
-function startIdleTimer() {
-  clearIdleTimer();
-  state.idleTimer = setTimeout(() => {
-    if (state.qrActiveUntil && Date.now() < state.qrActiveUntil) return;
-    showIdle();
-    els.displayQr.classList.add("hidden");
-    state.qrActiveUntil = 0;
-  }, 30000);
 }
 
 function clearIdleTimer() {

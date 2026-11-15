@@ -299,16 +299,6 @@
     state.idleTimer = null;
   }
 
-  function startIdleTimer() {
-    clearIdleTimer();
-    state.idleTimer = setTimeout(function () {
-      if (state.qrActiveUntil && Date.now() < state.qrActiveUntil) return;
-      showIdle();
-      if (els.displayQr) els.displayQr.classList.add("hidden");
-      state.qrActiveUntil = 0;
-    }, 30000);
-  }
-
   function showIdle() {
     if (els.displayIdle) els.displayIdle.classList.remove("hidden");
     if (els.displayIdleLogo) {
@@ -382,7 +372,7 @@
       if (els.displayOrderTitle) els.displayOrderTitle.textContent = "";
       if (els.displayOrderList) els.displayOrderList.innerHTML = "";
       hideIdle();
-      startIdleTimer();
+      // No idle timer: the POS sends DISPLAY_IDLE when the cart is empty/sent.
       return;
     }
 
@@ -434,7 +424,7 @@
         els.displayOrderList.innerHTML = openHtml;
       }
       hideIdle();
-      startIdleTimer();
+      // No idle timer: cashier bon stays visible until the POS sends DISPLAY_IDLE.
 
       // Rough overflow detection without requestAnimationFrame dependency.
       setTimeout(function () {
