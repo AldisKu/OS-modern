@@ -1,25 +1,46 @@
 {
-  "client_poll_interval_ms": 120000,
-  "voucher_enabled": true,
-  "voucher_api_url": "https://voucher.cafekomine.de/api/v1",
-  "zvt_enabled": true,
-  "zvt": {
-    "password": "000000",
-    "configByte": 154,
-    "registrationTlvPermitPrint": true,
-    "registrationIncludeCurrency": true,
-    "receiptMode": "broker",
-    "receiptParam1F04": 3,
-    "pollIntervalSeconds": 60,
-    "discoveryIntervalHours": 24,
-    "recoveryScanCooldownSeconds": 300,
-    "connectTimeoutMs": 5000,
-    "responseTimeoutMs": 2000,
-    "transactionTimeoutSeconds": 120,
-    "scanPorts": [20007, 20011, 40007],
-    "cidrs": ["192.168.0.0/24"],
-    "maxConcurrency": 32,
-    "currency": "EUR",
-    "print": { "mode": "lan", "lanHost": "192.168.0.32", "lanPort": 9100 }
-  }
+    "client_poll_interval_ms": 120000,
+    "voucher_enabled": true,
+    "voucher_api_url": "https://voucher.cafekomine.de/api/v1",
+    "pickup_url": "https://pickup.cafekomine.de/v2/",
+    "zvt_enabled": true,
+    "zvt": {
+        "password": "000000",
+        "configByte": 154,
+        "registrationTlvPermitPrint": true,
+        "registrationIncludeCurrency": true,
+        "receiptMode": "broker",
+        "receiptParam1F04": 3,
+        "pollIntervalSeconds": 60,
+        "discoveryIntervalHours": 24,
+        "recoveryScanCooldownSeconds": 300,
+        "connectTimeoutMs": 5000,
+        "responseTimeoutMs": 2000,
+        "transactionTimeoutSeconds": 120,
+        "scanPorts": [
+            20007,
+            20011,
+            40007
+        ],
+        "cidrs": [
+            "192.168.0.0/24"
+        ],
+        "maxConcurrency": 32,
+        "currency": "EUR",
+        "print": {
+            "mode": "lan",
+            "lanHost": "192.168.0.32",
+            "lanPort": 9100,
+            "compactMerchant": {
+                "fontEsc": "1b4d00",
+                "width": 32
+            },
+            "printAll": {
+                "mode": "cups",
+                "cupsHost": "192.168.0.10",
+                "cupsPrinter": "POS58MM",
+                "timeoutMs": 15000
+            }
+        }
+    }
 }

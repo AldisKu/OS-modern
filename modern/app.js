@@ -7,6 +7,7 @@ let brokerUrl = "ws://127.0.0.1:3077";
 const BROKER_MISS_GRACE_MS = 6000;
 const DEBUG_BROKER = false;
 let VOUCHER_API_URL = "";
+let PICKUP_URL = ""; // Pickup-App (Warenausgabe), Link im Menü; kommt aus config.json "pickup_url"
 const VOUCHER_REDEEM_PATTERNS = ["Gutschein einlösen", "Gutschein einloesen"];
 const VOUCHER_SELL_PATTERNS = ["Gutschein (Kauf)", "Gutschein(Kauf)", "Gutschein Kauf"];
 const VOUCHER_VARIABLE_PATTERN = "XXX Gutschein";
@@ -728,6 +729,7 @@ async function loadServerConfig() {
     if (cfgResp.ok) {
       const cfg = await cfgResp.json();
       if (cfg.voucher_enabled && cfg.voucher_api_url) VOUCHER_API_URL = cfg.voucher_api_url;
+      if (cfg.pickup_url) PICKUP_URL = cfg.pickup_url;
       if (cfg.zvt_enabled) state.zvtEnabled = true;
     }
   } catch (_) {}
@@ -2801,7 +2803,8 @@ async function openMenuModal() {
     // Group 1: Tischprotokoll · Kassenbons · Kartenbelege
     // Group 2: Lokale Konfiguration · Kartenterminals Tagesabschluss · Terminal scannen · Broker Debug
     // Group 3: remaining vendor menu items
-    const group1 = recordsBtn + kassenbonsBtns + cardReceiptsBtn;
+    const pickupBtn = PICKUP_URL ? `<button class="menu-link-btn" data-pickup="1">Pickup (Warenausgabe)</button>` : "";
+    const group1 = recordsBtn + kassenbonsBtns + cardReceiptsBtn + pickupBtn;
     const group2 = localBtn + eodBtn + scanBtn + brokerBtn;
     const group3 = restItems.map(linkBtn).join("");
 
@@ -2826,6 +2829,11 @@ async function openMenuModal() {
         b.onclick = () => {
           closeMenuModal();
           triggerTerminalScan();
+        };
+      } else if (b.dataset.pickup) {
+        b.onclick = () => {
+          closeMenuModal();
+          window.open(PICKUP_URL, "_blank", "noopener");
         };
       } else if (b.dataset.cardreceipts) {
         b.onclick = () => {
