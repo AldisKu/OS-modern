@@ -38,6 +38,27 @@ function buildPrintConfig(zvtConfig) {
   };
 }
 
+/**
+ * Separate print target for the "print all merchant receipts" job only, from
+ * config.json zvt.print.printAll. This lets the combined daily list go to a
+ * different printer (e.g. a 58mm CUPS queue POS58MM on kasse2) while single
+ * card receipts keep using the normal PRINT_CONFIG (LAN .32). If no printAll
+ * block is configured, falls back to the normal print config (unchanged
+ * behaviour).
+ */
+function buildPrintAllConfig(zvtConfig, fallback) {
+  const pa = (zvtConfig && zvtConfig.print && zvtConfig.print.printAll) || null;
+  if (!pa) return fallback;
+  return {
+    mode: pa.mode || "cups",
+    cupsPrinter: pa.cupsPrinter || fallback.cupsPrinter,
+    cupsHost: pa.cupsHost || null,     // e.g. "192.168.0.10" for kasse2 remote CUPS
+    lanHost: pa.lanHost || null,
+    lanPort: Number(pa.lanPort || 9100),
+    timeoutMs: Number(pa.timeoutMs || fallback.timeoutMs || 15000)
+  };
+}
+
 // Path to OrderSprinter's PHP config (for DSFinV-K company lookup at startup).
 // Override with ZVT_OS_CONFIG_PHP if the webroot differs.
 const OS_CONFIG_PHP = process.env.ZVT_OS_CONFIG_PHP || "/var/www/webapp/php/config.php";
@@ -132,11 +153,16 @@ export function initZvt(config, clients, brokerDir) {
   // One-time print setup from config.json (zvt.print). Two modes: "cups" and
   // "lan" (direct TCP to printer:9100). Env overrides still apply.
   PRINT_CONFIG = buildPrintConfig(config);
+  PRINT_ALL_CONFIG = buildPrintAllConfig(config, PRINT_CONFIG);
   printLog = log;
   log(`Printing: mode=${PRINT_CONFIG.mode}` +
       (PRINT_CONFIG.mode === "lan"
         ? ` lan=${PRINT_CONFIG.lanHost || "(unset!)"}:${PRINT_CONFIG.lanPort}`
         : ` cups=${PRINT_CONFIG.cupsPrinter}${PRINT_CONFIG.cupsHost ? "@" + PRINT_CONFIG.cupsHost : " (local)"}`));
+  log(`Printing (print-all): mode=${PRINT_ALL_CONFIG.mode}` +
+      (PRINT_ALL_CONFIG.mode === "lan"
+        ? ` lan=${PRINT_ALL_CONFIG.lanHost || "(unset!)"}:${PRINT_ALL_CONFIG.lanPort}`
+        : ` cups=${PRINT_ALL_CONFIG.cupsPrinter}${PRINT_ALL_CONFIG.cupsHost ? "@" + PRINT_ALL_CONFIG.cupsHost : " (local)"}`));
 
   // Persistent card-receipt store (files + index under <brokerDir>/receipts).
   // compactMerchant (font + line width for the "print all" job) comes from
@@ -377,7 +403,9 @@ export function initZvt(config, clients, brokerDir) {
             break;
           }
           try {
-            await printReceipt(lines, "merchant");
+            // "Print all" goes to its own target (PRINT_ALL_CONFIG, e.g. 58mm
+            // POS58MM on kasse2); single receipts stay on PRINT_CONFIG.
+            await printReceipt(lines, "merchant", null, PRINT_ALL_CONFIG);
             ws.send(JSON.stringify({ type: "PRINT_ALL_MERCHANT_DONE", count, success: true, ts: Date.now() }));
           } catch (e) {
             ws.send(JSON.stringify({ type: "PRINT_ALL_MERCHANT_DONE", count, success: false, error: e.message, ts: Date.now() }));
@@ -481,6 +509,7 @@ function broadcastTerminalList(clients, tm) {
 
 // Active print configuration, set once in initZvt() from config.json.
 let PRINT_CONFIG = { mode: "cups", cupsPrinter: CUPS_PRINTER, cupsHost: null, lanHost: null, lanPort: 9100, timeoutMs: 10000 };
+let PRINT_ALL_CONFIG = PRINT_CONFIG; // separate target for "print all" (set in initZvt)
 let printLog = () => {};
 
 /**
@@ -488,10 +517,10 @@ let printLog = () => {};
  * Builds the raw ESC/POS payload (text + cut) once and hands it to the
  * transport. Returns a promise that resolves on success, rejects on failure.
  */
-async function printReceipt(lines, type, tx) {
+async function printReceipt(lines, type, tx, cfgOverride) {
   const text = lines.join("\n") + "\n\n\n";
   const payload = Buffer.concat([Buffer.from(text, "utf8"), ESCPOS_CUT]);
-  const cfg = PRINT_CONFIG;
+  const cfg = cfgOverride || PRINT_CONFIG;
   if (cfg.mode === "lan") {
     return printViaLan(payload, cfg);
   }
