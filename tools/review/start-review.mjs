@@ -24,10 +24,18 @@ const runDir = path.join(os.homedir(), "pos-dev", "run", "review");
 const mock = await startMock({ port: 4010, ctl: 4011, tid: "69118151" });
 Object.assign(mock.state.defaults, { cardDelayMs: 4000, processMs: 1500 });
 const reuse = fs.existsSync(path.join(runDir, "broker", "payments-v2.sqlite"));
+// card receipts, "alle drucken" and EOD receipts go to the PDF capture queue (viewer http://192.168.0.117:8080/printed/)
+const PRINT = { mode: "cups", cupsPrinter: "PDFKASSE", cupsHost: null };
+if (reuse) {
+  const f = path.join(runDir, "config.json");
+  const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
+  cfg.zvt.print = PRINT;
+  fs.writeFileSync(f, JSON.stringify(cfg, null, 2));
+}
 const broker = await startBroker({ srcBroker: path.resolve(here, "../../broker"), port: 3078,
   ...(reuse ? { reuseRunDir: runDir } : { name: "review" }),
   terminals: [{ id: "terminal-1", name: "Terminal 1 (Mock)", mockPort: 4010, tid: "69118151" }],
-  zvt: { engine: "v2", legacyApiUrl: "http://127.0.0.1:8080/modern/modernapi.php", pollIntervalSeconds: 60, transactionTimeoutSeconds: 60 },
+  zvt: { engine: "v2", legacyApiUrl: "http://127.0.0.1:8080/modern/modernapi.php", pollIntervalSeconds: 60, transactionTimeoutSeconds: 60, print: PRINT },
   env: { BROKER_TOKEN: "" } });
 fs.writeFileSync(path.join(os.homedir(), "pos-dev", "review.pid"), String(process.pid));
 console.log(`review running: broker :3078 (run dir ${broker.runDir}${reuse ? ", journal kept" : ""}), mock :4010, control :4011`);
