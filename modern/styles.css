@@ -1119,3 +1119,10 @@ body {
   color: #fff;
   font-weight: 700;
 }
+
+/* Payment engine v2 */
+.v2-note { margin-top: 8px; font-size: 14px; color: var(--muted); }
+.v2-result { margin: 8px 0; font-weight: 600; }
+.v2-list .cr-info small { color: var(--muted); }
+.v2pay button:disabled, #v2-send:disabled, #v2-cancel:disabled, #v2-close:disabled, #v2-rev-cancel:disabled { opacity: 0.5; }
+#v2-open-badge { font-weight: 600; }

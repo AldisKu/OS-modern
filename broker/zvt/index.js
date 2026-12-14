@@ -184,17 +184,24 @@ export function initZvt(config, clients, brokerDir) {
     printReceipt: (lines, type, tx) => printReceipt(lines, type, tx)
   });
 
-  // Start polling and discovery
-  tm.startPolling();
-  tm.startDiscoverySchedule();
+  // Payment engine: "v1" (default, unchanged) or "v2" (broker/zvt2, journal + one controller per terminal).
+  // In v2 mode the v1 TerminalManager is NOT started: it must not open a second connection to a terminal.
+  const ENGINE = process.env.ZVT_ENGINE || config.engine || "v1";
+  log(`Payment engine: ${ENGINE}`);
+
+  // Start polling and discovery (v1 only)
+  if (ENGINE !== "v2") {
+    tm.startPolling();
+    tm.startDiscoverySchedule();
+  }
 
   // Notify POS clients when terminal status changes
   tm.onTerminalStatusChange = () => {
     broadcastTerminalList(clients, tm);
   };
 
-  // Periodic transaction cleanup
-  setInterval(() => ps.cleanup(), 60000);
+  // Periodic transaction cleanup (v1 only)
+  if (ENGINE !== "v2") setInterval(() => ps.cleanup(), 60000);
 
   log(`Initialized. Scanning ports: ${config.scanPorts || [20007, 20011, 40007]}`);
 
@@ -244,7 +251,7 @@ export function initZvt(config, clients, brokerDir) {
     return out;
   }
 
-  return {
+  const v1Handler = {
     /**
      * Handle incoming WebSocket message related to ZVT/payment.
      * @param {WebSocket} ws - The client WebSocket
@@ -460,6 +467,26 @@ export function initZvt(config, clients, brokerDir) {
         }
       }
     }
+  };
+  if (ENGINE !== "v2") return v1Handler;
+
+  // v2: loaded on demand, so a missing native module (better-sqlite3) can never break the v1 broker.
+  const enginePromise = import("../zvt2/engine.js")
+    .then((m) => m.createEngineV2({ config, clients, brokerDir, tm, receiptStore, printReceipt, v1: v1Handler, log }))
+    .catch((e) => { log(`V2 engine failed to start: ${e.stack || e.message}`); return null; });
+  return {
+    engine: "v2",
+    ready: enginePromise,
+    async handleMessage(ws, msg) {
+      const eng = await enginePromise;
+      if (!eng) {
+        ws.send(JSON.stringify({ type: "PAY_ERROR", code: "ENGINE_UNAVAILABLE", message: "Zahlungsmodul nicht verfügbar", ts: Date.now() }));
+        return;
+      }
+      return eng.handleMessage(ws, msg);
+    },
+    onRegister(ws) { enginePromise.then((eng) => eng && eng.onRegister(ws)); },
+    onSession(payload) { enginePromise.then((eng) => eng && eng.onSession(payload)); }
   };
 }
 

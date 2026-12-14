@@ -239,6 +239,53 @@ function redactSensitive($data) {
 	}
 	return $clean;
 }
+/**
+ * Payment engine v2: hand the cashier's PHP session to the broker (localhost only), so the broker can book a
+ * successful card payment through paydesk_pay even when the POS browser is gone. Never blocks or fails the caller.
+ * The session id is never logged here. Broker URL: modern/config.json "broker_internal_url" (default
+ * http://127.0.0.1:3077); token: env BROKER_TOKEN or plugins/config.json broker_token (optional).
+ */
+function brokerSessionNotify($event, $deviceId) {
+	$deviceId = preg_replace('/[^A-Za-z0-9_.:-]/', '', (string)$deviceId);
+	if ($deviceId === '' || strlen($deviceId) > 80) {
+		return false;
+	}
+	if (session_id() == '') {
+		session_start();
+	}
+	$base = 'http://127.0.0.1:3077';
+	$cfgFile = __DIR__ . '/../modern/config.json';
+	if (file_exists($cfgFile)) {
+		$cfg = json_decode(file_get_contents($cfgFile), true);
+		if (is_array($cfg) && !empty($cfg['broker_internal_url'])) {
+			$base = rtrim($cfg['broker_internal_url'], '/');
+		}
+	}
+	$token = getenv('BROKER_TOKEN') ?: '';
+	$pluginCfg = __DIR__ . '/../plugins/config.json';
+	if ($token === '' && file_exists($pluginCfg)) {
+		$pc = json_decode(file_get_contents($pluginCfg), true);
+		if (is_array($pc) && !empty($pc['broker_token'])) {
+			$token = $pc['broker_token'];
+		}
+	}
+	$payload = json_encode(array(
+		"event" => $event,
+		"deviceId" => $deviceId,
+		"userId" => isset($_SESSION['userid']) ? (string)$_SESSION['userid'] : null,
+		"userName" => $_SESSION['currentuser'] ?? null,
+		"sessionName" => session_name(),
+		"sessionId" => ($event === "SESSION") ? session_id() : null,
+		"ts" => time()
+	));
+	$headers = "Content-Type: application/json\r\n";
+	if ($token !== '') {
+		$headers .= "X-Broker-Token: " . $token . "\r\n";
+	}
+	$ctx = stream_context_create(array("http" => array("method" => "POST", "header" => $headers, "content" => $payload, "timeout" => 1, "ignore_errors" => true)));
+	$res = @file_get_contents($base . '/session', false, $ctx);
+	return $res !== false;
+}
 function logApi($cmd, $request, $response) {
 	global $logFile;
 	$entry = array(
@@ -278,6 +325,9 @@ if ($cmd == "login") {
 	$response = captureJson(function() use ($admin, $userid, $password, $modus, $time) {
 		$admin->tryAuthenticate($userid, $password, $modus, $time);
 	});
+	if (is_array($response) && ($response["status"] ?? "") === "YES") {
+		brokerSessionNotify("SESSION", $_POST["device_id"] ?? "");
+	}
 	echo json_encode($response);
 	logApi($cmd, $requestForLog, $response);
 	return;
@@ -287,6 +337,7 @@ if ($cmd == "logout") {
 	if (session_id() == '') {
 		session_start();
 	}
+	brokerSessionNotify("SESSION_END", $_POST["device_id"] ?? "");
 	session_destroy();
 	$response = array("status" => "OK");
 	echo json_encode($response);
@@ -416,6 +467,14 @@ if ($cmd == "config") {
 		if (is_array($cfg) && isset($cfg['client_poll_interval_ms'])) {
 			$clientPollMs = intval($cfg['client_poll_interval_ms']);
 		}
+		// optional: broker on another port (test instances); default 3077
+		if (is_array($cfg) && isset($cfg['broker_port'])) {
+			$bp = intval($cfg['broker_port']);
+			if ($bp > 0 && $bp < 65536) {
+				$brokerWs = $wsScheme . '://' . $host . ':' . $bp;
+				$brokerHttp = 'http://' . $host . ':' . $bp . '/event';
+			}
+		}
 	}
 	$response = array(
 		"status" => "OK",
@@ -455,6 +514,98 @@ if (!requireLogin()) {
 }
 
 switch ($cmd) {
+	case "session_announce":
+		// Payment engine v2: re-announce the logged-in session to the broker (after a broker restart / reconnect).
+		$announced = brokerSessionNotify("SESSION", $_POST["device_id"] ?? "");
+		$response = array("status" => "OK", "announced" => $announced);
+		echo json_encode($response);
+		logApi($cmd, $requestForLog, $response);
+		return;
+	case "bill_print":
+		// Payment engine v2: print an existing (booked) bill by its id. Wraps the legacy queueReceiptPrintJob unchanged.
+		$billid = intval($_POST["billid"] ?? 0);
+		if ($billid <= 0) {
+			$response = array("status" => "ERROR", "msg" => "billid required");
+		} else {
+			$_POST["billid"] = $billid;
+			$_POST["useaddrecprinter"] = intval($_POST["useaddrecprinter"] ?? 1);
+			$pq = new PrintQueue();
+			$r = captureJson(function() use ($pq) { $pq->handleCommand("queueReceiptPrintJob"); });
+			$response = ($r === "OK") ? array("status" => "OK", "billid" => $billid) : array("status" => "ERROR", "msg" => $r);
+		}
+		echo json_encode($response);
+		logApi($cmd, $requestForLog, $response);
+		return;
+	case "bill_make_host":
+		// Payment engine v2: convert a booked bill into a Bewirtungsbeleg with the legacy changeBillHost (cancel + recreate,
+		// two new bill ids, no id returned by legacy). The new bill is found exactly: the queue items of the original are read
+		// BEFORE the conversion and recreateBill re-points them to the new bill. Optional print of the new bill.
+		$billid = intval($_POST["billid"] ?? 0);
+		$doPrint = intval($_POST["print"] ?? 0) === 1;
+		$pdo = DbUtils::openDbAndReturnPdoStatic();
+		$orig = ($billid > 0) ? CommonUtils::fetchSqlAll($pdo, "SELECT id, brutto, paymentid, tableid, host, closingid, status FROM %bill% WHERE id=?", array($billid)) : array();
+		if (count($orig) !== 1) {
+			$response = array("status" => "ERROR", "code" => "NOT_FOUND", "msg" => "Bon nicht gefunden");
+		} else if ($orig[0]["status"] !== null || intval($orig[0]["host"]) === 1) {
+			$response = array("status" => "ERROR", "code" => "ALREADY_CONVERTED", "msg" => "Bon ist bereits storniert oder schon ein Bewirtungsbeleg");
+		} else if ($orig[0]["closingid"] !== null) {
+			$response = array("status" => "ERROR", "code" => "CLOSED", "msg" => "Bon ist bereits im Tagesabschluss");
+		} else {
+			$queueIds = array_map(function($r) { return intval($r["queueid"]); },
+				CommonUtils::fetchSqlAll($pdo, "SELECT queueid FROM %billproducts% WHERE billid=?", array($billid)));
+			$_POST["billid"] = $billid;
+			$_POST["isNowHost"] = 0;
+			$bill = new Bill();
+			$conv = captureJson(function() use ($bill) { $bill->handleCommand("changeBillHost"); });
+			if (!is_array($conv) || ($conv["status"] ?? "") !== "OK") {
+				$response = array("status" => "ERROR", "code" => "CONVERSION_FAILED", "msg" => is_array($conv) ? ($conv["msg"] ?? "Fehler") : (string)$conv);
+			} else {
+				$newId = null;
+				if (count($queueIds) > 0) {
+					$ph = implode(",", array_fill(0, count($queueIds), "?"));
+					$rows = CommonUtils::fetchSqlAll($pdo, "SELECT DISTINCT billid FROM %queue% WHERE id IN ($ph)", $queueIds);
+					if (count($rows) === 1 && $rows[0]["billid"] !== null && intval($rows[0]["billid"]) !== $billid) {
+						$newId = intval($rows[0]["billid"]);
+					}
+				}
+				$check = $newId ? CommonUtils::fetchSqlAll($pdo, "SELECT host, brutto, status FROM %bill% WHERE id=?", array($newId)) : array();
+				if (!$newId || count($check) !== 1 || intval($check[0]["host"]) !== 1 || $check[0]["brutto"] !== $orig[0]["brutto"] || $check[0]["status"] !== null) {
+					$response = array("status" => "ERROR", "code" => "CONVERTED_NOT_FOUND", "msg" => "Umgewandelt, neuer Bon nicht gefunden: bitte im Bon-Menü drucken", "originalBillId" => $billid);
+				} else {
+					$printed = false;
+					if ($doPrint) {
+						$_POST["billid"] = $newId;
+						$_POST["useaddrecprinter"] = 1;
+						$pq = new PrintQueue();
+						$printed = (captureJson(function() use ($pq) { $pq->handleCommand("queueReceiptPrintJob"); }) === "OK");
+					}
+					$response = array("status" => "OK", "originalBillId" => $billid, "newBillId" => $newId, "printed" => $printed);
+				}
+			}
+		}
+		echo json_encode($response);
+		logApi($cmd, $requestForLog, $response);
+		return;
+	case "queue_bill_lookup":
+		// Payment engine v2, read-only: which bill (if any) holds these queue items. Used to decide whether a
+		// booking whose response was lost actually happened (spec 10/14). No legacy function is changed.
+		$ids = array();
+		foreach (explode(",", (string)($_POST["ids"] ?? "")) as $id) {
+			if (ctype_digit(trim($id))) {
+				$ids[] = intval(trim($id));
+			}
+		}
+		if (count($ids) === 0 || count($ids) > 500) {
+			$response = array("status" => "ERROR", "msg" => "ids required");
+		} else {
+			$pdo = DbUtils::openDbAndReturnPdoStatic();
+			$ph = implode(",", array_fill(0, count($ids), "?"));
+			$rows = CommonUtils::fetchSqlAll($pdo, "SELECT id AS queueid, billid FROM %queue% WHERE id IN ($ph)", $ids);
+			$response = array("status" => "OK", "msg" => $rows);
+		}
+		echo json_encode($response);
+		logApi($cmd, $requestForLog, $response);
+		return;
 	case "menu_items":
 		header("Cache-Control: public, max-age=86400");
 		header_remove("Pragma");

@@ -1,5 +1,5 @@
 const API = "modernapi.php";
-const APP_VERSION = "75";
+const APP_VERSION = "76";
 // Debug: update/refresh timing. Toggle in browser console: window.DEBUG_UPDATES=false
 window.DEBUG_UPDATES = true;
 function dbgU(...a) { if (window.DEBUG_UPDATES) console.log("[UPD]", new Date().toISOString(), ...a); }
@@ -406,6 +406,9 @@ function initBroker() {
         state.brokerLabel = label;
         if (DEBUG_BROKER) console.log(`[BROKER] REGISTERED received: id=${state.brokerId}, clientName=${state.clientName}, label=${label}`);
         [els.statusBroker, els.orderBroker].filter(Boolean).forEach(el => el.textContent = state.brokerLabel);
+        // Payment v2: hand this POS's legacy session to the broker again (it may have restarted) so it can book
+        // card payments. Cheap no-op for a v1 broker.
+        if (state.user) api("session_announce", { device_id: ensureDeviceId() }).catch(() => {});
         return;
       }
       if (payload && payload.type === "DISPLAY_CONNECTED") {
@@ -451,11 +454,19 @@ function initBroker() {
       }
       // --- ZVT Payment messages ---
       if (payload && payload.type === "TERMINAL_LIST") {
-        state.terminals = payload.terminals || [];
-        // Restore saved terminal selection now that we have the list
-        restoreTerminalSelection();
-        renderTerminalSelector();
+        if ((payload.terminals || []).some(t => t && t.v2)) {
+          // payment engine v2 on the broker
+          state.payV2 = true;
+          v2ApplyTerminals(payload.terminals);
+        } else {
+          state.terminals = payload.terminals || [];
+          // Restore saved terminal selection now that we have the list
+          restoreTerminalSelection();
+          renderTerminalSelector();
+        }
       }
+      // --- Payment engine v2 messages (PAY_*, TERMINALS, UNRESOLVED, Storno) ---
+      if (payload && payload.type && handlePayV2Message(payload)) return;
       if (payload && payload.type === "PAYMENT_STATUS") {
         handlePaymentStatus(payload);
       }
@@ -717,6 +728,10 @@ function bindModals() {
       if (e.target === modal) {
         modal.classList.add("hidden");
         if (modal === els.priceModal) state.priceEntry = null;
+        // payment v2: a tap outside only hides the dialog, the payment / Storno goes on
+        if (modal === els.confirmModal && els.confirmBody.querySelector(".v2pay")) v2Hide();
+        if (modal === els.confirmModal && els.confirmBody.querySelector(".v2rev") && v2.reversal) v2.reversal.hidden = true;
+        if (modal === els.confirmModal && els.confirmBody.querySelector(".v2-list")) v2.listOpen = false;
       }
     });
   });
@@ -806,7 +821,7 @@ async function doLogin() {
     els.loginHint.textContent = "Bitte Benutzer-ID und Passwort";
     return;
   }
-  const res = await api("login", { userid, password, modus: 0, time: Math.floor(Date.now() / 1000) });
+  const res = await api("login", { userid, password, modus: 0, time: Math.floor(Date.now() / 1000), device_id: ensureDeviceId() });
   if (res.status === "YES") {
     els.loginHint.textContent = "";
     resetClientState();
@@ -2269,7 +2284,7 @@ async function doLogout() {
   state.displayConnected = false;
   state.brokerRegisteredAsUnknown = false;
   state.brokerRegisteredAsPos = false;
-  await api("logout", {});
+  await api("logout", { device_id: ensureDeviceId() });
   resetClientState();
   show(els.loginScreen);
 }
@@ -3820,7 +3835,8 @@ const EOD_STATUS_TEXT = {
   FAILED: "Fehlgeschlagen",
   UNCERTAIN: "Unbestätigt — bitte Terminalstatus prüfen",
   OFFLINE: "Nicht erreichbar",
-  BUSY: "Beschäftigt"
+  BUSY: "Beschäftigt",
+  BLOCKED: "Gesperrt — offene Kartenvorgänge zuerst klären"
 };
 
 /**
@@ -3958,14 +3974,18 @@ function renderCardReceipts(items) {
   const fmtTime = (iso) => { try { const d = new Date(iso); return d.toLocaleString("de-DE"); } catch (_) { return iso || ""; } };
   const rows = cardReceiptsState.items
     .filter(e => filter === "merchant" ? e.hasMerchant : e.hasCustomer)
-    .map(e => `
+    .map(e => {
+      const x = v2ReceiptRowExtras(e);   // v2 only: Storno button / state (empty for v1)
+      return `
       <div class="cr-row">
-        <div class="cr-info">${fmtTime(e.timestamp)} · ${fmtAmt(e.amountMinor)} · ${escapeHtml(e.cardName || "")}</div>
+        <div class="cr-info">${fmtTime(e.timestamp)} · ${fmtAmt(e.amountMinor)} · ${escapeHtml(e.cardName || "")}${x.label}</div>
         <div class="cr-actions">
           <button class="ghost cr-print" data-id="${escapeHtml(e.id)}">Drucken</button>
+          ${x.button}
           ${filter === "merchant" ? `<button class="ghost cr-del" data-id="${escapeHtml(e.id)}">Löschen</button>` : ""}
         </div>
-      </div>`).join("") || "<div>Keine Belege.</div>";
+      </div>`;
+    }).join("") || "<div>Keine Belege.</div>";
 
   const merchActive = filter === "merchant" ? "active" : "";
   const custActive = filter === "customer" ? "active" : "";
@@ -3979,8 +3999,15 @@ function renderCardReceipts(items) {
   `;
   els.confirmActions.innerHTML = `
     ${filter === "merchant" ? `<button class="primary" id="cr-printall">Alle drucken</button>` : ""}
+    ${state.payV2 ? `<button class="ghost" id="cr-open-items">Offene Vorgänge${v2OpenCount() ? " (" + v2OpenCount() + ")" : ""}</button>` : ""}
     <button class="ghost" id="cr-close">Schließen</button>
   `;
+  els.confirmBody.querySelectorAll(".cr-storno").forEach(b => b.onclick = () => {
+    const entry = cardReceiptsState.items.find(x => x.id === b.dataset.id);
+    if (entry) v2ConfirmReversal(entry);
+  });
+  const openItems = document.getElementById("cr-open-items");
+  if (openItems) openItems.onclick = () => v2OpenUnresolvedList();
 
   els.confirmBody.querySelectorAll(".cr-tab").forEach(b => b.onclick = () => {
     cardReceiptsState.filter = b.dataset.filter;
@@ -4072,6 +4099,7 @@ function renderTerminalSelector() {
       renderTerminalSelector();
     });
   });
+  if (state.payV2) v2RenderBadge();
 }
 
 function saveTerminalSelection(terminalId) {
@@ -4107,6 +4135,8 @@ function startTerminalPayment(amountMinor, paymentId, printBon) {
   if (!state.selectedTerminal) {
     return false;
   }
+  // broker runs payment engine v2: journal-backed flow (see "Payment engine v2" below)
+  if (state.payV2) return startPaymentV2(amountMinor, paymentId, printBon);
   if (!state.brokerWs || state.brokerWs.readyState !== WebSocket.OPEN) {
     alert("Broker nicht verbunden");
     return false;
@@ -4588,6 +4618,874 @@ function showTerminalPicker() {
       }
     };
   });
+}
+
+// ====================================================================
+// Payment engine v2 (broker config zvt.engine = "v2").
+//
+// The broker journal is the record; this UI only renders its snapshots (PAY_STATE) and sends commands with a
+// client-generated commandId (a resend after a reconnect returns the stored result, nothing happens twice).
+// Rules (newtransactionhandling.md + Addenda A/B):
+//  - Send / Cancel controls are disabled until the broker answered; a cancel shows "Abbruch läuft" until the
+//    terminal confirmed it (a cancel can still end in a successful payment).
+//  - Closing / hiding the dialog never cancels anything. The dialog comes back on the next state change and after
+//    a reload (PAY_ACTIVE).
+//  - The broker books the bill (paydesk_pay with this POS's session). The POS only shows the result, runs the
+//    side effects (e-bon, refresh, Bewirtung reset) and asks which papers to print.
+//  - Unknown outcomes are resolved by a cashier in "Offene Kartenvorgänge" (any POS).
+// The v1 code path above stays untouched for zvt.engine = "v1".
+// ====================================================================
+
+const V2_ACTIVE_ATTEMPT = ["ACCEPTED", "PREPARING", "AUTHORISATION_SENT", "IN_PROGRESS", "CANCELLING"];
+const V2_REVERSAL_RUNNING = ["ACCEPTED", "PREPARING", "AUTHORISATION_SENT", "IN_PROGRESS", "CANCELLING"];
+const V2_CTX_KEY = "v2_pay_ctx";
+const V2_PENDING_TIMEOUT_MS = 15000;
+
+state.payV2 = false;
+const v2 = {
+  ctx: null,            // the payment shown by the dialog (one at a time per POS)
+  unresolved: [],       // central list (UNRESOLVED payments, open bookings)
+  reversals: [],        // open Storno items
+  reversal: null,       // Storno currently shown { reversalId, view, text, pending }
+  countdownTimer: null
+};
+
+const v2Euro = (minor) => (minor == null ? "" : (minor / 100).toFixed(2).replace(".", ",") + " €");
+const v2Time = (ms) => { try { return new Date(ms).toLocaleTimeString("de-DE"); } catch (_) { return ""; } };
+const v2Id = () => generateUUID();
+
+function v2Send(msg) {
+  if (!state.brokerWs || state.brokerWs.readyState !== WebSocket.OPEN) return false;
+  state.brokerWs.send(JSON.stringify(msg));
+  return true;
+}
+
+// ---------------------------------------------------------------- local persistence (restore after reload)
+function v2LoadStore() {
+  try { return JSON.parse(localStorage.getItem(V2_CTX_KEY) || "{}") || {}; } catch (_) { return {}; }
+}
+function v2SaveCtx(ctx) {
+  if (!ctx) return;
+  try {
+    const all = v2LoadStore();
+    const { snapshot, text, pendingTimer, hidden, ...keep } = ctx;
+    all[ctx.paymentId] = { ...keep, savedAt: Date.now() };
+    // keep the store small: drop entries older than 12 h
+    for (const [k, v] of Object.entries(all)) if (!v.savedAt || Date.now() - v.savedAt > 12 * 3600 * 1000) delete all[k];
+    localStorage.setItem(V2_CTX_KEY, JSON.stringify(all));
+  } catch (_) {}
+}
+function v2DropCtx(paymentId) {
+  try { const all = v2LoadStore(); delete all[paymentId]; localStorage.setItem(V2_CTX_KEY, JSON.stringify(all)); } catch (_) {}
+}
+
+// ---------------------------------------------------------------- terminals
+/** Broker TERMINALS / TERMINAL_LIST (v2 view) -> state.terminals in the format the selector understands. */
+function v2ApplyTerminals(list) {
+  state.terminals = (list || []).map(t => {
+    const v = t.v2 || t;
+    let status = "OFFLINE";
+    if (v.available || v.reservedBySelf) status = "AVAILABLE";
+    else if (v.state && v.state !== "OFFLINE") status = "BUSY";
+    return { id: v.id, name: v.name, status, v2: v };
+  });
+  restoreTerminalSelection();
+  renderTerminalSelector();
+}
+
+// ---------------------------------------------------------------- start
+/**
+ * v2 replacement for startTerminalPayment: create the dialog context for the current paydesk bill.
+ * Nothing is sent yet; the payment is created by the first PAY_REQUEST ("Zahlen").
+ */
+function startPaymentV2(billTotalMinor, paymentMethod, printBon) {
+  if (!state.brokerWs || state.brokerWs.readyState !== WebSocket.OPEN) { alert("Broker nicht verbunden"); return false; }
+  // a payment of this POS is still open: show it instead of starting a second one
+  if (v2.ctx && v2CtxOpen(v2.ctx)) { v2.ctx.hidden = false; v2Render(); return true; }
+  if (!state.paydeskTable) return false;
+  const queueIds = (state.paydeskReceipt || []).map(i => Number(i.id)).filter(n => Number.isFinite(n));
+  if (!queueIds.length) return false;
+  v2.ctx = {
+    paymentId: v2Id(),
+    tableId: state.paydeskTable.id,
+    tableName: state.paydeskTable.name,
+    queueIds,
+    billTotalMinor,
+    terminalId: state.selectedTerminal.id,
+    terminalName: state.selectedTerminal.name,
+    paymentMethod,
+    printBon: !!printBon,
+    host: !!state.paydeskHost,
+    amountInput: "",
+    pending: null,
+    created: false,
+    sideEffectsDone: false,
+    receiptsDone: false,
+    hidden: false,
+    snapshot: null,
+    text: ""
+  };
+  v2SaveCtx(v2.ctx);
+  v2Render();
+  sendBrokerMessage({ type: "DISPLAY_UPDATE", mode: "payment", payload: { state: "amount_entry", amount: (billTotalMinor / 100).toFixed(2) } });
+  return true;
+}
+
+/** true while the dialog context still needs the cashier (not closed and receipts not chosen yet) */
+function v2CtxOpen(ctx) {
+  const s = ctx.snapshot;
+  if (!s) return true;                                     // amount entry, nothing sent yet
+  if (s.state === "CLOSED") return false;
+  if (s.state === "REVERSED") return false;
+  if (s.state === "PAID" && s.booking.state === "BOOKED" && ctx.receiptsDone) return false;
+  return true;
+}
+
+function v2LastAttempt(s) {
+  if (!s || !s.attempts || !s.attempts.length) return null;
+  return s.attempts.reduce((a, b) => (b.seq > a.seq ? b : a));
+}
+
+/** current phase of the dialog, derived from the journal snapshot only */
+function v2Phase(ctx) {
+  const s = ctx.snapshot;
+  if (!s) return ctx.pending && ctx.pending.type === "PAY_REQUEST" ? "SENDING" : "AMOUNT";
+  const a = v2LastAttempt(s);
+  switch (s.state) {
+    case "OPEN":
+      if (a && V2_ACTIVE_ATTEMPT.includes(a.state)) return (a.cancelRequested || a.state === "CANCELLING") ? "CANCELLING" : "RUNNING";
+      return "RUNNING";
+    case "RETRY": return ctx.pending && ctx.pending.type === "PAY_REQUEST" ? "SENDING" : "RETRY";
+    case "UNRESOLVED": return "UNRESOLVED";
+    case "PAID":
+      if (s.booking.state === "BOOKED") return ctx.receiptsDone ? "DONE" : "RECEIPTS";
+      if (s.booking.state === "BOOKING_FAILED" || s.booking.state === "BOOKING_UNKNOWN") return "BOOKING_PROBLEM";
+      return "BOOKING";
+    case "REVERSED": return "REVERSED";
+    case "CLOSED": return "CLOSED";
+    default: return "RUNNING";
+  }
+}
+
+// ---------------------------------------------------------------- commands
+function v2Command(type, fields) {
+  const ctx = v2.ctx;
+  const msg = { type, commandId: v2Id(), ...fields };
+  if (ctx) {
+    ctx.pending = { type, commandId: msg.commandId, msg };
+    v2SaveCtx(ctx);
+    clearTimeout(ctx.pendingTimer);
+    // no answer (lost socket): ask for the journal state; the pending command is re-sent on reconnect
+    ctx.pendingTimer = setTimeout(() => {
+      if (v2.ctx === ctx && ctx.pending && ctx.pending.commandId === msg.commandId) {
+        ctx.pendingStale = true;
+        v2Send({ type: "PAY_STATUS_GET", paymentId: ctx.paymentId });
+        v2Render();
+      }
+    }, V2_PENDING_TIMEOUT_MS);
+  }
+  if (!v2Send(msg)) { if (ctx) ctx.pendingStale = true; }
+  v2Render();
+  return msg.commandId;
+}
+
+function v2ClearPending(commandId) {
+  const ctx = v2.ctx;
+  if (!ctx || !ctx.pending) return;
+  if (commandId && ctx.pending.commandId !== commandId) return;
+  clearTimeout(ctx.pendingTimer);
+  ctx.pending = null; ctx.pendingStale = false;
+  v2SaveCtx(ctx);
+}
+
+function v2ParseAmount(ctx) {
+  const base = ctx.snapshot ? ctx.snapshot.billTotalMinor : ctx.billTotalMinor;
+  if (ctx.amountInput === "") return { ok: true, minor: base };
+  const parsed = parseFloat(ctx.amountInput.replace(",", "."));
+  if (isNaN(parsed) || parsed <= 0) return { ok: false, error: "Ungültiger Betrag" };
+  const minor = Math.round(parsed * 100);
+  if (minor < base) return { ok: false, error: "Betrag darf nicht kleiner als Rechnungsbetrag sein" };
+  return { ok: true, minor };
+}
+
+function v2Pay() {
+  const ctx = v2.ctx;
+  if (!ctx || ctx.pending) return;
+  const amt = v2ParseAmount(ctx);
+  if (!amt.ok) { ctx.error = amt.error; v2Render(); return; }
+  ctx.error = null;
+  ctx.lastAmountMinor = amt.minor;
+  v2Command("PAY_REQUEST", {
+    paymentId: ctx.paymentId, terminalId: ctx.terminalId, queueIds: ctx.queueIds, tableId: ctx.tableId,
+    billTotalMinor: ctx.billTotalMinor, amountMinor: amt.minor, paymentMethod: ctx.paymentMethod, host: ctx.host
+  });
+  sendBrokerMessage({ type: "DISPLAY_UPDATE", mode: "payment", payload: { state: "waiting_card", amount: (amt.minor / 100).toFixed(2).replace(".", ",") } });
+}
+
+function v2Cancel() {
+  const ctx = v2.ctx;
+  if (!ctx || ctx.pending) return;
+  v2Command("PAY_CANCEL", { paymentId: ctx.paymentId });
+}
+
+/** end the payment without a charge. Before the first send there is nothing on the broker to close. */
+function v2ClosePayment() {
+  const ctx = v2.ctx;
+  if (!ctx || ctx.pending) return;
+  if (!ctx.snapshot && !ctx.created) { v2Finish(ctx, true); return; }
+  v2Command("PAY_CLOSE", { paymentId: ctx.paymentId });
+}
+
+/** the dialog goes away, the payment stays as it is (never a cancel) */
+function v2Hide() {
+  // nothing sent yet: hiding the amount entry is the same as "Abbrechen"
+  if (v2.ctx && !v2.ctx.created && !v2.ctx.pending) { v2Finish(v2.ctx, true); return; }
+  if (v2.ctx) v2.ctx.hidden = true;
+  els.confirmModal.classList.add("hidden");
+  v2StopCountdown();
+  if (v2.ctx && v2CtxOpen(v2.ctx) && v2.ctx.snapshot) showStatusMessage("Kartenzahlung läuft weiter (Tisch " + (v2.ctx.tableName || v2.ctx.tableId) + ")");
+}
+
+function v2Finish(ctx, idle) {
+  clearTimeout(ctx.pendingTimer);
+  v2DropCtx(ctx.paymentId);
+  if (v2.ctx === ctx) v2.ctx = null;
+  v2StopCountdown();
+  if (els.confirmBody.querySelector(".v2pay")) els.confirmModal.classList.add("hidden");
+  if (idle) sendBrokerMessage({ type: "DISPLAY_IDLE" });
+}
+
+// ---------------------------------------------------------------- rendering
+function v2StopCountdown() { if (v2.countdownTimer) { clearInterval(v2.countdownTimer); v2.countdownTimer = null; } }
+function v2StartCountdown(expiresAt) {
+  v2StopCountdown();
+  if (!expiresAt) return;
+  const tick = () => {
+    const el = document.getElementById("v2-countdown");
+    if (!el) { v2StopCountdown(); return; }
+    const left = Math.max(0, Math.round((expiresAt - Date.now()) / 1000));
+    el.textContent = left > 0 ? `Terminal für diese Zahlung reserviert: noch ${left} s` : "Reservierung abgelaufen (Senden reserviert neu, falls frei)";
+  };
+  tick();
+  v2.countdownTimer = setInterval(tick, 1000);
+}
+
+function v2Keypad() {
+  return `
+      <div class="zvt-amount-keypad">
+        <div class="keyboard-row"><button type="button" data-k="1">1</button><button type="button" data-k="2">2</button><button type="button" data-k="3">3</button></div>
+        <div class="keyboard-row"><button type="button" data-k="4">4</button><button type="button" data-k="5">5</button><button type="button" data-k="6">6</button></div>
+        <div class="keyboard-row"><button type="button" data-k="7">7</button><button type="button" data-k="8">8</button><button type="button" data-k="9">9</button></div>
+        <div class="keyboard-row"><button type="button" data-k="0">0</button><button type="button" data-k=",">,</button><button type="button" data-k="back">←</button></div>
+      </div>`;
+}
+
+function v2AttemptResultText(a) {
+  if (!a) return "";
+  const reason = a.outcome && a.outcome.reason ? ` (${escapeHtml(String(a.outcome.reason))})` : "";
+  if (a.state === "DECLINED") return `✗ Zahlung abgelehnt${reason}`;
+  if (a.state === "CANCELLED") return "Zahlung abgebrochen — es wurde nichts abgebucht";
+  if (a.state === "FAILED") return `Fehler — es wurde nichts abgebucht${reason}`;
+  return "";
+}
+
+function v2Render() {
+  const ctx = v2.ctx;
+  if (!ctx || ctx.hidden) return;
+  const phase = v2Phase(ctx);
+  if (phase === "CLOSED" || phase === "DONE") { v2Finish(ctx, phase === "CLOSED"); return; }
+  if (phase === "REVERSED") { v2Finish(ctx, false); return; }
+
+  // payment dialog has priority over the "change amount" numpad (as in v1)
+  if (els.priceModal && !els.priceModal.classList.contains("hidden")) { els.priceModal.classList.add("hidden"); state.priceEntry = null; }
+  resetConfirmActionsLayout();
+  v2StopCountdown();
+  const s = ctx.snapshot;
+  const a = v2LastAttempt(s);
+  const busy = !!ctx.pending;
+  const dis = busy ? "disabled" : "";
+  const bill = v2Euro(s ? s.billTotalMinor : ctx.billTotalMinor);
+  const head = `<div class="zvt-payment-label">Tisch ${escapeHtml(String(ctx.tableName ?? ctx.tableId ?? ""))} · Rechnung ${bill}</div>`;
+  const term = `<div class="zvt-payment-terminal">${escapeHtml(ctx.terminalName || ctx.terminalId || "")}</div>`;
+  const stale = ctx.pendingStale ? `<div class="v2-note">Keine Antwort vom Broker — Status wird abgefragt…</div>` : "";
+  const err = ctx.error ? `<div class="zvt-payment-declined">${escapeHtml(ctx.error)}</div>` : "";
+  let body = "", actions = "";
+
+  if (phase === "AMOUNT" || phase === "RETRY" || phase === "SENDING") {
+    const result = phase === "RETRY" ? `<div class="v2-result">${v2AttemptResultText(a)}</div>` : "";
+    const shown = ctx.amountInput ? ctx.amountInput + " €" : `Betrag eingeben oder leer = ${bill}`;
+    body = `${head}${result}
+      <div class="zvt-payment-amount-input"><div class="zvt-amount-display" id="zvt-amount-display">${escapeHtml(shown)}</div></div>
+      ${v2Keypad()}${term}
+      ${phase === "RETRY" && s && s.holdsTerminal ? `<div class="v2-note" id="v2-countdown"></div>` : ""}
+      ${phase === "SENDING" ? `<div class="zvt-payment-status">Wird an Terminal gesendet…</div>` : ""}${err}${stale}`;
+    actions = `
+      <button class="ghost" id="v2-close" ${dis}>${phase === "AMOUNT" ? "Abbrechen" : "Ohne Kartenzahlung schließen"}</button>
+      <button class="primary" id="v2-send" ${dis}>${phase === "RETRY" ? "Erneut senden" : "Zahlen"}</button>`;
+  } else if (phase === "RUNNING" || phase === "CANCELLING") {
+    const amount = v2Euro(a ? a.amountMinor : ctx.lastAmountMinor);
+    const status = phase === "CANCELLING"
+      ? "Abbruch läuft — warte auf Bestätigung des Terminals. Die Zahlung kann trotzdem noch durchgehen."
+      : (ctx.text || (a && a.sent ? "Bitte Karte am Terminal vorhalten…" : "Wird an Terminal gesendet…"));
+    body = `${head}<div class="zvt-payment-amount">${amount}</div>${term}
+      <div class="zvt-payment-status" id="zvt-payment-status">${escapeHtml(status)}</div>${stale}`;
+    actions = `
+      <button class="ghost" id="v2-hide">Ausblenden</button>
+      <button class="ghost" id="v2-cancel" ${busy || phase === "CANCELLING" ? "disabled" : ""}>${phase === "CANCELLING" ? "Abbruch läuft…" : "Abbrechen"}</button>`;
+  } else if (phase === "UNRESOLVED") {
+    body = `${head}<div class="zvt-payment-amount">${v2Euro(a ? a.amountMinor : null)}</div>${term}
+      <div class="zvt-payment-unknown">⚠ Zahlungsstatus unklar</div>
+      <p>Die Verbindung zum Terminal ist während der Zahlung abgerissen. Bitte am Terminal prüfen (letzter Beleg / Journal),
+      ob die Zahlung durchgeführt wurde. Rechnung und Terminal bleiben gesperrt, bis das geklärt ist.</p>${stale}`;
+    actions = `
+      <button class="ghost" id="v2-hide">Später klären</button>
+      <button class="ghost" id="v2-res-no" ${dis}>Nicht bezahlt</button>
+      <button class="primary" id="v2-res-yes" ${dis}>Bezahlt</button>`;
+    els.confirmActions.classList.add("actions-3");
+  } else if (phase === "BOOKING") {
+    body = `${head}<div class="zvt-payment-success">✓ Zahlung erfolgreich</div>
+      <div class="zvt-payment-amount">${v2Euro(a ? (a.outcome && a.outcome.amountMinor) || a.amountMinor : null)}</div>
+      <div class="zvt-payment-status">Rechnung wird gebucht…</div>
+      ${s.booking.error ? `<div class="v2-note">${escapeHtml(s.booking.error)}</div>` : ""}`;
+    actions = `<button class="ghost" id="v2-hide">Ausblenden</button>`;
+  } else if (phase === "BOOKING_PROBLEM") {
+    const unknown = s.booking.state === "BOOKING_UNKNOWN";
+    body = `${head}<div class="zvt-payment-success">✓ Zahlung erfolgreich</div>
+      <div class="zvt-payment-unknown">⚠ ${unknown ? "Buchung unklar — wird geprüft" : "Buchung fehlgeschlagen"}</div>
+      ${s.booking.error ? `<div class="v2-note">${escapeHtml(s.booking.error)}</div>` : ""}
+      <p>Die Kartenzahlung ist durch. Die Rechnung darf nicht noch einmal kassiert werden.</p>${err}`;
+    actions = `
+      <button class="ghost" id="v2-hide">Später klären</button>
+      <button class="primary" id="v2-book-retry" ${dis}>${unknown ? "Erneut prüfen" : "Erneut buchen"}</button>`;
+  } else if (phase === "RECEIPTS") {
+    v2SideEffects(ctx);
+    v2ShowReceiptChoice(ctx);
+    return;
+  }
+
+  els.confirmTitle.textContent = "Kartenzahlung";
+  els.confirmBody.innerHTML = `<div class="zvt-payment-dialog v2pay">${body}</div>`;
+  els.confirmActions.innerHTML = actions;
+  els.confirmModal.classList.remove("hidden");
+
+  // bindings
+  els.confirmBody.querySelectorAll("[data-k]").forEach(btn => {
+    btn.disabled = busy;
+    btn.onclick = () => {
+      if (ctx.pending) return;
+      const k = btn.dataset.k;
+      ctx.amountInput = k === "back" ? ctx.amountInput.slice(0, -1) : (ctx.amountInput + k).slice(0, 9);
+      ctx.error = null;
+      const d = document.getElementById("zvt-amount-display");
+      if (d) d.textContent = ctx.amountInput ? ctx.amountInput + " €" : `Betrag eingeben oder leer = ${bill}`;
+      sendBrokerMessage({ type: "DISPLAY_UPDATE", mode: "payment", payload: { state: "amount_entry", amount: ctx.amountInput || bill.replace(" €", "") } });
+    };
+  });
+  const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+  on("v2-send", v2Pay);
+  on("v2-close", v2ClosePayment);
+  on("v2-cancel", v2Cancel);
+  on("v2-hide", v2Hide);
+  on("v2-res-yes", () => v2ConfirmResolve(ctx.snapshot, a, "PAID"));
+  on("v2-res-no", () => v2ConfirmResolve(ctx.snapshot, a, "NOT_PERFORMED"));
+  on("v2-book-retry", () => { if (!ctx.pending) v2Command("RESOLVE_BOOKING", { paymentId: ctx.paymentId, decision: "RETRY", evidence: { note: "Erneut buchen (Kasse)" } }); });
+  if (phase === "RETRY" && s && s.holdsTerminal) v2StartCountdown(s.reservationExpiresAt);
+}
+
+/** BOOKED: once per payment, the same follow-up the v1 paydeskPay ran after a successful booking */
+async function v2SideEffects(ctx) {
+  if (ctx.sideEffectsDone) return;
+  ctx.sideEffectsDone = true;
+  v2SaveCtx(ctx);
+  const b = ctx.snapshot.booking;
+  if (b.ebonUrl && b.ebonRef) sendDisplayEbon(b.ebonUrl, b.ebonRef); else sendDisplayIdle();
+  state.paydeskHost = false;
+  if (els.paydeskHost) els.paydeskHost.classList.remove("active");
+  applyBewirtungButtonLock();
+  try {
+    const onPaydesk = els.paydeskScreen && !els.paydeskScreen.classList.contains("hidden");
+    if (onPaydesk && state.paydeskTable && String(state.paydeskTable.id) === String(ctx.tableId)) {
+      await selectPaydeskTable(state.paydeskTable.id, state.paydeskTable.name);
+      if ((state.paydeskOpen || []).length === 0) show(els.startScreen);
+    }
+    await refreshTables();
+    renderTables();
+  } catch (e) { console.warn("v2 refresh after booking failed", e); }
+}
+
+/**
+ * Receipt choice after BOOKED. Kassenbon = PAY_PRINT_BILL, Bewirtungsbeleg = PAY_CONVERT_HOST (prints the new bill),
+ * Kartenbeleg = customer copy, printed last. Any way of closing this popup counts as OK (the payment is booked).
+ */
+function v2ShowReceiptChoice(ctx) {
+  const s = ctx.snapshot;
+  const a = s.attempts.find(x => x.attemptId === s.paidAttemptId) || v2LastAttempt(s);
+  const amount = v2Euro(a ? (a.outcome && a.outcome.amountMinor) || a.amountMinor : null);
+  // booked with Bewirtung already: nothing to ask, print everything (as v1)
+  if (s.host) { v2FinalizeReceipts(ctx, { karte: true, kassenbon: true, bewirtung: false }); return; }
+  const preKasse = !!ctx.printBon;
+  resetConfirmActionsLayout();
+  els.confirmTitle.textContent = "Belege";
+  els.confirmBody.innerHTML = `
+    <div class="zvt-payment-dialog v2pay">
+      <div class="zvt-payment-success">&#10003; Zahlung erfolgreich, Rechnung gebucht</div>
+      <div class="zvt-payment-amount">${amount}</div>
+      <div class="receipt-choice">
+        <label class="receipt-switch"><input type="checkbox" id="rc-kartenbeleg"> Kartenbeleg</label>
+        <label class="receipt-switch"><input type="checkbox" id="rc-kassenbon" ${preKasse ? "checked" : ""}> Kassenbon</label>
+        <label class="receipt-switch"><input type="checkbox" id="rc-bewirtung"> Bewirtungsbeleg</label>
+      </div>
+    </div>`;
+  els.confirmActions.innerHTML = `<button class="primary" id="rc-ok">OK</button>`;
+  els.confirmModal.classList.remove("hidden");
+  const cbKarte = document.getElementById("rc-kartenbeleg");
+  const cbKasse = document.getElementById("rc-kassenbon");
+  const cbBew = document.getElementById("rc-bewirtung");
+  cbBew.addEventListener("change", () => {
+    if (cbBew.checked) { cbKasse.checked = true; cbKasse.disabled = true; } else cbKasse.disabled = false;
+  });
+  let done = false;
+  const finalize = () => {
+    if (done) return;
+    done = true;
+    els.confirmModal.removeEventListener("click", backdrop);
+    v2FinalizeReceipts(ctx, { karte: cbKarte.checked, kassenbon: cbKasse.checked, bewirtung: cbBew.checked });
+  };
+  const backdrop = (e) => { if (e.target === els.confirmModal) finalize(); };
+  els.confirmModal.addEventListener("click", backdrop);
+  document.getElementById("rc-ok").onclick = finalize;
+}
+
+function v2FinalizeReceipts(ctx, choices) {
+  ctx.receiptsDone = true;
+  v2SaveCtx(ctx);
+  els.confirmModal.classList.add("hidden");
+  const paymentId = ctx.paymentId;
+  // bill first, card receipt last (requirement from v1); the card copy is sent when the bill answer came back
+  ctx.afterBill = choices.karte ? () => v2Send({ type: "PAY_PRINT_CARD_RECEIPT", paymentId }) : null;
+  v2.lastFinalized = ctx;
+  if (choices.bewirtung) v2Send({ type: "PAY_CONVERT_HOST", commandId: v2Id(), paymentId, print: true });
+  else if (choices.kassenbon) v2Send({ type: "PAY_PRINT_BILL", commandId: v2Id(), paymentId, useaddrecprinter: 1 });
+  else if (ctx.afterBill) { ctx.afterBill(); ctx.afterBill = null; }
+  v2Finish(ctx, false);
+}
+
+// ---------------------------------------------------------------- resolution (UNKNOWN attempt)
+function v2ConfirmResolve(snapshotOrItem, attempt, decision) {
+  const paymentId = snapshotOrItem.paymentId || snapshotOrItem.payment_id;
+  const attemptId = attempt ? attempt.attemptId : snapshotOrItem.unknown_attempt_id;
+  const amount = attempt ? attempt.amountMinor : snapshotOrItem.unknown_amount_minor;
+  if (!attemptId) { showWarnPopup("Kein offener Zahlungsversuch gefunden."); return; }
+  resetConfirmActionsLayout();
+  const paid = decision === "PAID";
+  els.confirmTitle.textContent = paid ? "Als bezahlt bestätigen" : "Als nicht bezahlt bestätigen";
+  els.confirmBody.innerHTML = `<div class="zvt-payment-dialog v2pay-resolve">
+      <p>${paid
+        ? `Die Zahlung über <b>${v2Euro(amount)}</b> ist laut Terminal (Beleg / Journal) <b>durchgeführt</b>. Die Rechnung wird danach automatisch gebucht.`
+        : `Laut Terminal wurde <b>nichts abgebucht</b> (${v2Euro(amount)}). Die Rechnung bleibt offen und kann neu kassiert werden.`}</p>
+      <label>Notiz (z. B. Beleg-Nr.): <input type="text" id="v2-res-note" maxlength="200" style="width:100%"></label>
+    </div>`;
+  els.confirmActions.innerHTML = `<button class="ghost" id="v2-res-back">Zurück</button><button class="primary" id="v2-res-ok">Bestätigen</button>`;
+  els.confirmModal.classList.remove("hidden");
+  document.getElementById("v2-res-back").onclick = () => {
+    if (v2.ctx && v2.ctx.paymentId === paymentId) { v2.ctx.hidden = false; v2Render(); } else v2OpenUnresolvedList();
+  };
+  const ok = document.getElementById("v2-res-ok");
+  ok.onclick = () => {
+    setButtonBusy(ok, true);
+    const note = document.getElementById("v2-res-note").value.trim();
+    const evidence = { note: note || (paid ? "am Terminal geprüft: bezahlt" : "am Terminal geprüft: nicht bezahlt"), checkedAtTerminal: true };
+    const fields = { attemptId, decision, evidence };
+    if (v2.ctx && v2.ctx.paymentId === paymentId) { v2.ctx.hidden = false; v2Command("RESOLVE_ATTEMPT", fields); }
+    else { v2Send({ type: "RESOLVE_ATTEMPT", commandId: v2Id(), ...fields }); els.confirmBody.innerHTML = "<p>Wird gespeichert…</p>"; els.confirmActions.innerHTML = ""; }
+  };
+}
+
+// ---------------------------------------------------------------- central list (S7)
+function v2OpenCount() { return (v2.unresolved || []).length + (v2.reversals || []).length; }
+
+function v2OpenUnresolvedList() {
+  v2.listOpen = true;
+  v2RenderUnresolvedList();
+  v2Send({ type: "UNRESOLVED_LIST" });
+}
+
+function v2RenderUnresolvedList() {
+  if (!v2.listOpen) return;
+  resetConfirmActionsLayout();
+  const termName = (id) => (state.terminals.find(t => t.id === id) || {}).name || id;
+  const payRows = (v2.unresolved || []).map(u => {
+    let label, buttons = "";
+    if (u.state === "UNRESOLVED") {
+      label = `⚠ Zahlung unklar · ${v2Euro(u.unknown_amount_minor)}`;
+      buttons = `<button class="ghost" data-act="res-no" data-id="${escapeHtml(u.payment_id)}">Nicht bezahlt</button>
+                 <button class="primary" data-act="res-yes" data-id="${escapeHtml(u.payment_id)}">Bezahlt</button>`;
+    } else if (u.booking_state === "BOOKING_FAILED" || u.booking_state === "BOOKING_UNKNOWN") {
+      label = `Bezahlt, ${u.booking_state === "BOOKING_FAILED" ? "Buchung fehlgeschlagen" : "Buchung unklar"}${u.booking_error ? " (" + escapeHtml(u.booking_error) + ")" : ""}`;
+      buttons = `<button class="ghost" data-act="book-retry" data-id="${escapeHtml(u.payment_id)}">Erneut buchen</button>
+                 <button class="ghost" data-act="book-manual" data-id="${escapeHtml(u.payment_id)}">Manuell gebucht</button>`;
+    } else {
+      label = "Bezahlt, Buchung ausstehend (wartet auf Anmeldung der Kasse)";
+      buttons = `<button class="ghost" data-act="book-retry" data-id="${escapeHtml(u.payment_id)}">Buchung anstoßen</button>`;
+    }
+    return `<div class="cr-row"><div class="cr-info">${label}<br><small>${escapeHtml(termName(u.terminal_id))} · Tisch ${escapeHtml(String(u.table_id ?? "-"))} · Rechnung ${v2Euro(u.bill_total_minor)} · ${escapeHtml(u.pos_id || "")} · ${v2Time(u.updated_at)}</small></div>
+      <div class="cr-actions">${buttons}</div></div>`;
+  });
+  const revRows = (v2.reversals || []).map(r => {
+    let label, buttons = "";
+    if (r.state === "UNKNOWN") {
+      label = `⚠ Storno unklar · ${v2Euro(r.amount_minor)} · Beleg ${escapeHtml(String(r.receipt_number || ""))}`;
+      buttons = `<button class="ghost" data-act="rev-no" data-id="${escapeHtml(r.reversal_id)}">Nicht durchgeführt</button>
+                 <button class="primary" data-act="rev-yes" data-id="${escapeHtml(r.reversal_id)}">Durchgeführt</button>`;
+    } else if (r.state === "SUCCESS") {
+      label = `Storno ${v2Euro(r.amount_minor)} (Beleg ${escapeHtml(String(r.receipt_number || ""))}) — Rechnung in OrderSprinter manuell korrigieren`;
+      buttons = `<button class="primary" data-act="rev-ack" data-id="${escapeHtml(r.reversal_id)}">Erledigt</button>`;
+    } else {
+      label = `Storno läuft · ${v2Euro(r.amount_minor)} · Beleg ${escapeHtml(String(r.receipt_number || ""))}`;
+      buttons = `<button class="ghost" data-act="rev-show" data-id="${escapeHtml(r.reversal_id)}">Anzeigen</button>`;
+    }
+    return `<div class="cr-row"><div class="cr-info">${label}<br><small>${escapeHtml(termName(r.terminal_id))} · ${v2Time(r.updated_at)}</small></div>
+      <div class="cr-actions">${buttons}</div></div>`;
+  });
+  els.confirmTitle.textContent = "Offene Kartenvorgänge";
+  els.confirmBody.innerHTML = `<div class="cr-list v2-list">${[...payRows, ...revRows].join("") || "<div>Keine offenen Vorgänge.</div>"}</div>
+    <p class="v2-note">Solange hier etwas offen ist, ist der Kartenterminal-Tagesabschluss gesperrt (außer bei „Erledigt“-Hinweisen).</p>`;
+  els.confirmActions.innerHTML = `<button class="ghost" id="v2-list-close">Schließen</button>`;
+  els.confirmModal.classList.remove("hidden");
+  document.getElementById("v2-list-close").onclick = () => { v2.listOpen = false; els.confirmModal.classList.add("hidden"); };
+  els.confirmBody.querySelectorAll("button[data-act]").forEach(btn => {
+    btn.onclick = () => {
+      const id = btn.dataset.id, act = btn.dataset.act;
+      const u = (v2.unresolved || []).find(x => x.payment_id === id);
+      const r = (v2.reversals || []).find(x => x.reversal_id === id);
+      if (act === "res-yes" || act === "res-no") { v2.listOpen = false; v2ConfirmResolve(u, null, act === "res-yes" ? "PAID" : "NOT_PERFORMED"); }
+      else if (act === "book-retry") { setButtonBusy(btn, true); v2Send({ type: "RESOLVE_BOOKING", commandId: v2Id(), paymentId: id, decision: "RETRY", evidence: { note: "Erneut buchen (Liste)" } }); }
+      else if (act === "book-manual") {
+        const note = window.prompt("Wie wurde die Rechnung gebucht? (Pflichtfeld)", "");
+        if (!note || !note.trim()) return;
+        const billId = window.prompt("Rechnungs-ID in OrderSprinter (optional)", "") || "";
+        setButtonBusy(btn, true);
+        v2Send({ type: "RESOLVE_BOOKING", commandId: v2Id(), paymentId: id, decision: "BOOKED", billId: billId.trim(), evidence: { note: note.trim() } });
+      }
+      else if (act === "rev-yes" || act === "rev-no") {
+        const note = window.prompt(act === "rev-yes" ? "Storno laut Terminal durchgeführt. Notiz (z. B. Beleg-Nr.):" : "Storno laut Terminal NICHT durchgeführt. Notiz:", "");
+        if (note === null) return;
+        setButtonBusy(btn, true);
+        v2Send({ type: "RESOLVE_REVERSAL", commandId: v2Id(), reversalId: id, decision: act === "rev-yes" ? "DONE" : "NOT_PERFORMED", evidence: { note: note.trim() || "am Terminal geprüft" } });
+      }
+      else if (act === "rev-ack") { setButtonBusy(btn, true); v2Send({ type: "REVERSAL_ACK", commandId: v2Id(), reversalId: id }); }
+      else if (act === "rev-show" && r) { v2.listOpen = false; v2ShowReversal(r.reversal_id); }
+    };
+  });
+}
+
+/** warning button in the paydesk terminal bar while something is open */
+function v2RenderBadge() {
+  const container = document.getElementById("zvt-terminal-selector");
+  if (!container || !state.payV2) return;
+  let badge = document.getElementById("v2-open-badge");
+  const n = v2OpenCount();
+  if (!n) { if (badge) badge.remove(); return; }
+  if (!badge) {
+    badge = document.createElement("button");
+    badge.id = "v2-open-badge";
+    badge.className = "zvt-terminal-btn zvt-busy";
+    badge.onclick = () => v2OpenUnresolvedList();
+    container.appendChild(badge);
+  }
+  badge.textContent = `⚠ ${n} offen`;
+}
+
+// ---------------------------------------------------------------- Storno (Addendum B)
+function v2ConfirmReversal(entry) {
+  resetConfirmActionsLayout();
+  const termName = (state.terminals.find(t => t.id === entry.terminalId) || {}).name || entry.terminalId;
+  els.confirmTitle.textContent = "Storno";
+  els.confirmBody.innerHTML = `<div class="zvt-payment-dialog">
+      <p>Kartenzahlung <b>${v2Euro(entry.amountMinor)}</b> (${escapeHtml(entry.cardName || "")}, Beleg ${escapeHtml(String(entry.receiptNumber || ""))})
+      am Terminal <b>${escapeHtml(termName)}</b> stornieren?</p>
+      <p>Die Rechnung in OrderSprinter wird dabei <b>nicht</b> geändert — das bitte danach manuell erledigen.</p>
+    </div>`;
+  els.confirmActions.innerHTML = `<button class="ghost" id="v2-rev-back">Zurück</button><button class="primary" id="v2-rev-go">Stornieren</button>`;
+  els.confirmModal.classList.remove("hidden");
+  document.getElementById("v2-rev-back").onclick = () => openCardReceiptsModal();
+  const go = document.getElementById("v2-rev-go");
+  go.onclick = () => {
+    setButtonBusy(go, true);
+    const commandId = v2Id();
+    v2.reversal = { reversalId: null, commandId, receiptEntryId: entry.id, view: null, text: "", pending: true };
+    v2Send({ type: "PAY_REVERSE", commandId, receiptEntryId: entry.id });
+    v2RenderReversal();
+  };
+}
+
+function v2ShowReversal(reversalId) {
+  const known = (v2.reversals || []).find(x => x.reversal_id === reversalId);
+  v2.reversal = { reversalId, view: known ? { reversalId, state: known.state, amountMinor: known.amount_minor, receiptNumber: known.receipt_number, terminalId: known.terminal_id } : null, text: "", pending: false };
+  v2RenderReversal();
+}
+
+function v2RenderReversal() {
+  const r = v2.reversal;
+  if (!r || r.hidden) return;
+  resetConfirmActionsLayout();
+  const v = r.view;
+  let body, actions;
+  if (r.error) {
+    body = `<div class="zvt-payment-declined">${escapeHtml(r.error)}</div>`;
+    actions = `<button class="primary" id="v2-rev-ok">OK</button>`;
+  } else if (!v) {
+    body = `<div class="zvt-payment-status">Storno wird gestartet…</div>`;
+    actions = "";
+  } else if (V2_REVERSAL_RUNNING.includes(v.state)) {
+    const cancelling = v.cancelRequested || v.state === "CANCELLING";
+    body = `<div class="zvt-payment-amount">Storno ${v2Euro(v.amountMinor)}</div>
+      <div class="zvt-payment-status">${escapeHtml(cancelling ? "Abbruch läuft — warte auf Bestätigung des Terminals" : (r.text || "Storno läuft — ggf. Karte am Terminal vorhalten"))}</div>`;
+    actions = `<button class="ghost" id="v2-rev-hide">Ausblenden</button>
+      <button class="ghost" id="v2-rev-cancel" ${cancelling || r.pending ? "disabled" : ""}>${cancelling ? "Abbruch läuft…" : "Abbrechen"}</button>`;
+  } else if (v.state === "SUCCESS") {
+    body = `<div class="zvt-payment-success">✓ Storno erfolgreich (${v2Euro(v.amountMinor)})</div>
+      <p>Bitte jetzt die Rechnung in OrderSprinter manuell korrigieren. Bis dahin bleibt der Hinweis in „Offene Kartenvorgänge“.</p>`;
+    actions = v.acknowledged ? `<button class="primary" id="v2-rev-ok">OK</button>`
+      : `<button class="ghost" id="v2-rev-ok">Später</button><button class="primary" id="v2-rev-ack">Erledigt</button>`;
+  } else if (v.state === "UNKNOWN") {
+    body = `<div class="zvt-payment-unknown">⚠ Storno-Status unklar</div>
+      <p>Bitte am Terminal prüfen, ob der Storno durchgeführt wurde, und in „Offene Kartenvorgänge“ klären. Das Terminal bleibt bis dahin gesperrt.</p>`;
+    actions = `<button class="ghost" id="v2-rev-ok">Später</button><button class="primary" id="v2-rev-list">Jetzt klären</button>`;
+  } else {
+    const txt = v.state === "DECLINED" ? "Storno abgelehnt" : v.state === "CANCELLED" ? "Storno abgebrochen" : "Storno fehlgeschlagen";
+    body = `<div class="zvt-payment-declined">✗ ${txt}${v.reason ? " (" + escapeHtml(String(v.reason)) + ")" : ""}</div><p>Es wurde nichts zurückgebucht.</p>`;
+    actions = `<button class="primary" id="v2-rev-ok">OK</button>`;
+  }
+  els.confirmTitle.textContent = "Storno";
+  els.confirmBody.innerHTML = `<div class="zvt-payment-dialog v2rev">${body}</div>`;
+  els.confirmActions.innerHTML = actions;
+  els.confirmModal.classList.remove("hidden");
+  const on = (id, fn) => { const el = document.getElementById(id); if (el) el.onclick = fn; };
+  on("v2-rev-ok", () => { v2.reversal = null; openCardReceiptsModal(); });
+  on("v2-rev-hide", () => { r.hidden = true; els.confirmModal.classList.add("hidden"); });
+  on("v2-rev-cancel", () => { r.pending = true; v2Send({ type: "PAY_REVERSE_CANCEL", commandId: v2Id(), reversalId: r.reversalId }); v2RenderReversal(); });
+  on("v2-rev-ack", () => v2Send({ type: "REVERSAL_ACK", commandId: v2Id(), reversalId: r.reversalId }));
+  on("v2-rev-list", () => { v2.reversal = null; v2OpenUnresolvedList(); });
+}
+
+// ---------------------------------------------------------------- incoming messages
+/** returns true when the message was a v2 payment message */
+function handlePayV2Message(m) {
+  switch (m.type) {
+    case "PAY_ACTIVE": {
+      state.payV2 = true;
+      if (Array.isArray(m.terminals)) v2ApplyTerminals(m.terminals);
+      v2.unresolved = m.unresolved || []; v2.reversals = m.reversals || [];
+      v2RenderBadge();
+      const store = v2LoadStore();
+      const payments = m.payments || [];
+      // restore the dialog: the payment the dialog showed, else the first open one of this POS
+      const current = v2.ctx && payments.find(p => p.paymentId === v2.ctx.paymentId);
+      const pick = current || payments[0];
+      if (pick) {
+        if (!v2.ctx || v2.ctx.paymentId !== pick.paymentId) v2.ctx = v2CtxFromSnapshot(pick, store[pick.paymentId]);
+        v2.ctx.snapshot = pick;
+        v2.ctx.created = true;
+        v2ResendPending();
+        v2Render();
+      } else if (v2.ctx && v2.ctx.created) {
+        // not active any more (booked / closed meanwhile): fetch its final state
+        v2ResendPending();
+        v2Send({ type: "PAY_STATUS_GET", paymentId: v2.ctx.paymentId });
+      } else {
+        // booked payments whose receipts were never chosen (reload right after BOOKED)
+        for (const [pid, c] of Object.entries(store)) {
+          if (c.created && !c.receiptsDone && Date.now() - (c.savedAt || 0) < 30 * 60 * 1000) {
+            v2.ctx = { ...c, snapshot: null, hidden: false };
+            v2Send({ type: "PAY_STATUS_GET", paymentId: pid });
+            break;
+          }
+        }
+      }
+      return true;
+    }
+    case "PAY_STATE":
+    case "PAY_STATUS": {
+      const s = m.payment;
+      // restored context the broker does not know (any more): forget it
+      if (!s && m.type === "PAY_STATUS" && v2.ctx && v2.ctx.created && !v2.ctx.snapshot) { v2Finish(v2.ctx, false); return true; }
+      if (!s || s.foreign) return true;
+      v2OnSnapshot(s);
+      return true;
+    }
+    case "PAY_TEXT":
+      if (v2.ctx && v2.ctx.paymentId === m.paymentId) {
+        v2.ctx.text = m.text || "";
+        const el = document.getElementById("zvt-payment-status");
+        if (el && v2Phase(v2.ctx) === "RUNNING") el.textContent = v2.ctx.text;
+      }
+      return true;
+    case "TERMINALS":
+      state.payV2 = true;
+      v2ApplyTerminals(m.terminals);
+      v2RenderBadge();
+      return true;
+    case "UNRESOLVED":
+      v2.unresolved = m.items || []; v2.reversals = m.reversals || [];
+      v2RenderBadge();
+      if (v2.listOpen && !els.confirmModal.classList.contains("hidden") && els.confirmBody.querySelector(".v2-list")) v2RenderUnresolvedList();
+      return true;
+    case "PAY_ACCEPTED":
+      if (v2.ctx && v2.ctx.paymentId === m.paymentId) {
+        v2ClearPending(m.commandId);
+        v2.ctx.created = true;
+        v2.ctx.text = "";
+        if (m.payment) v2.ctx.snapshot = m.payment;
+        v2SaveCtx(v2.ctx);
+        v2Render();
+      }
+      return true;
+    case "PAY_CANCEL_RESULT":
+    case "PAY_CLOSED":
+    case "RESOLVED":
+    case "BOOKING_RESOLVED":
+      if (v2.ctx && v2.ctx.pending && v2.ctx.pending.commandId === m.commandId) {
+        v2ClearPending(m.commandId);
+        if (m.payment) v2OnSnapshot(m.payment); else v2Render();
+      } else if (m.type === "RESOLVED" || m.type === "BOOKING_RESOLVED") {
+        if (m.payment) v2OnSnapshot(m.payment);
+        if (!v2.ctx || v2.ctx.hidden || !m.payment || v2.ctx.paymentId !== m.payment.paymentId) v2OpenUnresolvedList();
+      }
+      if (m.type === "PAY_CLOSED" && v2.ctx && v2.ctx.paymentId === m.paymentId) v2Finish(v2.ctx, true);
+      return true;
+    case "PAY_REJECTED":
+    case "PAY_ERROR": {
+      if (v2.reversal && v2.reversal.commandId && v2.reversal.commandId === m.commandId) {
+        v2.reversal.error = m.message || m.code; v2.reversal.pending = false; v2RenderReversal(); return true;
+      }
+      const ctx = v2.ctx;
+      if (ctx && ctx.pending && ctx.pending.commandId === m.commandId) {
+        v2ClearPending(m.commandId);
+        const texts = {
+          TERMINAL_BUSY: m.details && m.details.byOtherPos ? "Terminal wird gerade von einer anderen Kasse benutzt" : "Terminal ist belegt",
+          TERMINAL_RECOVERING: "Terminal hat einen ungeklärten Vorgang — bitte zuerst in „Offene Kartenvorgänge“ klären",
+          TERMINAL_UNAVAILABLE: "Terminal nicht bekannt / nicht erreichbar",
+          BILL_BUSY: "Diese Rechnung hat bereits eine laufende oder bezahlte Kartenzahlung",
+          AMOUNT_BELOW_BILL: "Betrag darf nicht kleiner als Rechnungsbetrag sein",
+          ATTEMPT_ACTIVE: "Es läuft noch ein Zahlungsversuch",
+          NOT_OWNER: "Diese Zahlung gehört zu einer anderen Kasse",
+          WRONG_TERMINAL: "Eine Zahlung bleibt auf ihrem Terminal"
+        };
+        ctx.error = texts[m.code] || m.message || m.code || "Fehler";
+        // the first request was refused: the broker closed (or never created) that payment id -> next try uses a new one
+        if (!ctx.created && m.command === "PAY_REQUEST") { v2DropCtx(ctx.paymentId); ctx.paymentId = v2Id(); v2SaveCtx(ctx); }
+        v2Render();
+      } else if (m.command === "RESOLVE_BOOKING" || m.command === "RESOLVE_REVERSAL" || m.command === "REVERSAL_ACK" || m.command === "RESOLVE_ATTEMPT") {
+        showWarnPopup(m.message || m.code || "Fehler");
+      }
+      return true;
+    }
+    case "PAY_BILL_PRINTED":
+    case "PAY_HOST_CONVERTED": {
+      const c = v2.lastFinalized && v2.lastFinalized.paymentId === m.paymentId ? v2.lastFinalized : null;
+      if (!m.ok) {
+        const what = m.type === "PAY_HOST_CONVERTED" ? "Bewirtungsbeleg konnte nicht erstellt werden" : "Kassenbon konnte nicht gedruckt werden";
+        showWarnPopup(`${what}: ${m.message || m.code || "Fehler"}. Die Zahlung ist gebucht; bitte den Beleg in OrderSprinter nachdrucken.`);
+      }
+      if (c && c.afterBill) { c.afterBill(); c.afterBill = null; }
+      return true;
+    }
+    case "PAY_REVERSE_ACCEPTED":
+      if (v2.reversal && v2.reversal.commandId === m.commandId) {
+        v2.reversal.reversalId = m.reversal.reversalId; v2.reversal.view = m.reversal; v2.reversal.pending = false;
+        v2RenderReversal();
+      }
+      return true;
+    case "REVERSAL_STATE":
+      if (v2.reversal && v2.reversal.reversalId && m.reversal && m.reversal.reversalId === v2.reversal.reversalId) {
+        const before = v2.reversal.view && v2.reversal.view.state;
+        v2.reversal.view = m.reversal; v2.reversal.pending = false;
+        if (before !== m.reversal.state) v2.reversal.hidden = false;
+        v2RenderReversal();
+      }
+      return true;
+    case "REVERSAL_TEXT":
+      if (v2.reversal && v2.reversal.reversalId === m.reversalId) { v2.reversal.text = m.text || ""; v2RenderReversal(); }
+      return true;
+    case "PAY_REVERSE_CANCEL_RESULT":
+      if (v2.reversal && v2.reversal.reversalId === m.reversalId) { v2.reversal.pending = false; v2RenderReversal(); }
+      return true;
+    case "REVERSAL_ACKED":
+    case "REVERSAL_RESOLVED":
+      if (v2.reversal && v2.reversal.reversalId === m.reversalId) { v2.reversal = null; openCardReceiptsModal(); }
+      else if (v2.listOpen) v2Send({ type: "UNRESOLVED_LIST" });
+      return true;
+    default:
+      return false;
+  }
+}
+
+function v2CtxFromSnapshot(s, stored) {
+  const term = state.terminals.find(t => t.id === s.terminalId);
+  return {
+    paymentId: s.paymentId, tableId: s.tableId, tableName: (stored && stored.tableName) || s.tableId, queueIds: (stored && stored.queueIds) || [],
+    billTotalMinor: s.billTotalMinor, terminalId: s.terminalId, terminalName: (term && term.name) || (stored && stored.terminalName) || s.terminalId,
+    paymentMethod: stored ? stored.paymentMethod : null, printBon: stored ? !!stored.printBon : false, host: !!s.host,
+    amountInput: (stored && stored.amountInput) || "", pending: (stored && stored.pending) || null, created: true,
+    sideEffectsDone: !!(stored && stored.sideEffectsDone), receiptsDone: !!(stored && stored.receiptsDone),
+    hidden: false, snapshot: s, text: ""
+  };
+}
+
+/** after a reconnect: resend the command that got no answer (same commandId -> stored result, no duplicate) */
+function v2ResendPending() {
+  const ctx = v2.ctx;
+  if (ctx && ctx.pending && ctx.pending.msg) { ctx.pendingStale = false; v2Send(ctx.pending.msg); }
+}
+
+function v2OnSnapshot(s) {
+  if (s.posId && s.posId !== ensureDeviceId()) return;     // another POS's payment (resolved from the list): not ours to show
+  if (!v2.ctx || v2.ctx.paymentId !== s.paymentId) {
+    // a payment of this POS the dialog does not show (e.g. resolved from the list): open it if it needs the cashier
+    if (v2.ctx && v2CtxOpen(v2.ctx)) return;
+    const stored = v2LoadStore()[s.paymentId];
+    if (s.state === "CLOSED" || s.state === "REVERSED" || (s.booking.state === "BOOKED" && (!stored || stored.receiptsDone))) return;
+    v2.ctx = v2CtxFromSnapshot(s, stored);
+  }
+  const ctx = v2.ctx;
+  if (ctx.snapshot && s.revision != null && ctx.snapshot.revision != null && s.revision < ctx.snapshot.revision) return;  // stale
+  const before = v2Phase(ctx);
+  ctx.snapshot = s;
+  ctx.created = true;
+  // an answer for the pending command may have been lost: the snapshot shows it took effect
+  if (ctx.pending && ctx.pendingStale) {
+    const a = v2LastAttempt(s);
+    if ((ctx.pending.type === "PAY_REQUEST" && a && V2_ACTIVE_ATTEMPT.includes(a.state)) || ctx.pending.type !== "PAY_REQUEST") v2ClearPending();
+  }
+  // booked by hand without a bill id: there is no bill the broker could print -> no receipt choice
+  if (s.state === "PAID" && s.booking.state === "BOOKED" && !s.booking.billId) { ctx.receiptsDone = true; ctx.sideEffectsDone = true; }
+  const after = v2Phase(ctx);
+  if (before !== after) { ctx.hidden = false; ctx.text = after === "RUNNING" ? ctx.text : ""; }
+  if (after === "RETRY" && before !== "RETRY") {
+    const a = v2LastAttempt(s);
+    // keep the amount that was sent (tip included) for the next try
+    if (a && a.amountMinor !== s.billTotalMinor && !ctx.amountInput) ctx.amountInput = (a.amountMinor / 100).toFixed(2).replace(".", ",");
+    sendBrokerMessage({ type: "DISPLAY_UPDATE", mode: "payment", payload: { state: "amount_entry", amount: (s.billTotalMinor / 100).toFixed(2) } });
+  }
+  v2SaveCtx(ctx);
+  v2Render();
+}
+
+/** Kartenbelege: Storno button / Storno state for one receipt row (v2 lists only) */
+function v2ReceiptRowExtras(e) {
+  if (!state.payV2) return { label: "", button: "" };
+  let label = "";
+  if (e.type === "REVERSAL") label = " · <b>Storno-Beleg</b>";
+  if (e.reversal) {
+    const st = e.reversal.state;
+    if (st === "SUCCESS") label += " · <b>storniert</b>";
+    else if (st === "UNKNOWN") label += " · <b>Storno unklar</b>";
+    else if (V2_REVERSAL_RUNNING.includes(st)) label += " · Storno läuft";
+    else label += ` · Storno ${st === "DECLINED" ? "abgelehnt" : st === "CANCELLED" ? "abgebrochen" : "fehlgeschlagen"}`;
+  }
+  const button = e.reversible ? `<button class="ghost cr-storno" data-id="${escapeHtml(e.id)}">Storno</button>` : "";
+  return { label, button };
 }
 
 // ====================================================================

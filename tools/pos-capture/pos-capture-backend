@@ -1,0 +1,64 @@
+#!/usr/bin/python3
+"""
+CUPS backend "pos-capture" (TEST TOOL): instead of printing, store the raw ESC/POS job and render it.
+
+  device URI:  pos-capture:/<QUEUE>          e.g. pos-capture:/PDFKASSE
+  result    :  /var/spool/pos-capture/<QUEUE>/<YYYYmmdd-HHMMSS>-j<jobid>.{bin,pdf,png,txt}
+
+The raw job is always written first. A rendering problem is logged but never fails the CUPS job
+(a failing backend would make CUPS retry or stop the queue and the Javaprinter would loop).
+Installed as /usr/lib/cups/backend/pos-capture (root:root 0755: CUPS runs it as user lp).
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+SPOOL = "/var/spool/pos-capture"
+RENDER = "/usr/local/lib/pos-capture/escpos_render.py"
+
+
+def main():
+    if len(sys.argv) == 1:                                 # device discovery
+        print('direct pos-capture "Unknown" "POS ESC/POS capture (renders PDF)"')
+        return 0
+    if len(sys.argv) < 6:
+        print("Usage: pos-capture job-id user title copies options [file]", file=sys.stderr)
+        return 1
+    jobid = re.sub(r"[^0-9A-Za-z]", "", sys.argv[1]) or "0"
+    uri = os.environ.get("DEVICE_URI", "")
+    queue = uri.split(":", 1)[1] if ":" in uri else os.environ.get("PRINTER", "unknown")
+    queue = re.sub(r"[^A-Za-z0-9_-]", "", queue) or "unknown"
+    if len(sys.argv) > 6:
+        with open(sys.argv[6], "rb") as f:
+            data = f.read()
+    else:
+        data = sys.stdin.buffer.read()
+
+    os.umask(0o002)
+    d = os.path.join(SPOOL, queue)
+    os.makedirs(d, mode=0o2775, exist_ok=True)
+    stem = os.path.join(d, "%s-j%s" % (time.strftime("%Y%m%d-%H%M%S"), jobid))
+    base, k = stem, 1
+    while os.path.exists(base + ".bin"):                   # same second and job id (should not happen): never overwrite
+        k += 1
+        base = "%s-%d" % (stem, k)
+    tmp = base + ".bin.tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, base + ".bin")
+    print("INFO: captured %d bytes as %s" % (len(data), os.path.basename(base)), file=sys.stderr)
+    try:
+        subprocess.run([sys.executable, RENDER, base + ".bin"], timeout=60, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        print("INFO: rendered %s" % os.path.basename(base), file=sys.stderr)
+    except subprocess.CalledProcessError as e:
+        print("WARNING: render reported errors for %s: %s" % (os.path.basename(base), e.stderr.decode("utf8", "replace")[-300:]), file=sys.stderr)
+    except Exception as e:
+        print("WARNING: render failed for %s: %r" % (os.path.basename(base), e), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

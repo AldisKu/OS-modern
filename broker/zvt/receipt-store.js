@@ -183,7 +183,8 @@ export class ReceiptStore {
 
     const entry = {
       id: `${stamp}-${ta}-${term}`,
-      type: "MERCHANT_PAYMENT", // vs. "TERMINAL_EOD" (see saveEod)
+      type: tx.type || "MERCHANT_PAYMENT", // vs. "TERMINAL_EOD" (see saveEod); v2 also "REVERSAL" (Storno)
+      reversalOf: tx.reversalOf || null,  // v2: entry id of the reversed payment receipt
       requestId: tx.requestId || null,
       timestamp: date.toISOString(),
       terminalId: tx.terminalId || null,

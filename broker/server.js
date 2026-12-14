@@ -122,6 +122,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // v2 payment engine: modernapi.php hands over the cashier's PHP session after login (loopback only, never logged)
+  if (req.method === "POST" && req.url === "/session") {
+    const ra = (req.socket && req.socket.remoteAddress) || "";
+    const loopback = ra === "127.0.0.1" || ra === "::1" || ra === "::ffff:127.0.0.1";
+    if (!loopback || (TOKEN && req.headers["x-broker-token"] !== TOKEN)) {
+      res.writeHead(403);
+      res.end("forbidden");
+      return;
+    }
+    let body = "";
+    req.on("data", (chunk) => { body += chunk.toString(); if (body.length > 4096) req.destroy(); });
+    req.on("end", () => {
+      let payload = null;
+      try { payload = JSON.parse(body || "{}"); } catch (_) { payload = null; }
+      const ok = !!(payload && zvtHandler && typeof zvtHandler.onSession === "function");
+      if (ok) zvtHandler.onSession(payload);
+      res.writeHead(ok ? 200 : 400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: ok ? "OK" : "IGNORED" }));
+    });
+    return;
+  }
   if (req.method === "POST" && req.url === "/event") {
     if (TOKEN && req.headers["x-broker-token"] !== TOKEN) {
       res.writeHead(401);
@@ -203,6 +224,8 @@ wss.on("connection", (ws, req) => {
       );
       ws.send(JSON.stringify({ type: "REGISTERED", id: ws.meta.id, clientName: ws.meta.clientName, list: posList, ts: Date.now() }));
       sendPosListToDisplays();
+      // v2: restore active and unresolved payments of this POS after a reload / reconnect
+      if (zvtHandler && typeof zvtHandler.onRegister === "function" && ws.meta.role === "pos") zvtHandler.onRegister(ws);
       return;
     }
     if (msg.type === "REQUEST_POS_LIST") {
@@ -261,6 +284,13 @@ wss.on("connection", (ws, req) => {
     }
     // --- ZVT/Payment message routing ---
     if (zvtHandler && (
+      // v2 payment protocol (only answered when zvt.engine = "v2")
+      msg.type === "PAY_REQUEST" || msg.type === "PAY_CANCEL" || msg.type === "PAY_CLOSE" ||
+      msg.type === "PAY_STATUS_GET" || msg.type === "PAY_LIST_ACTIVE" ||
+      msg.type === "UNRESOLVED_LIST" || msg.type === "RESOLVE_ATTEMPT" ||
+      msg.type === "PAY_PRINT_BILL" || msg.type === "PAY_CONVERT_HOST" ||
+      msg.type === "PAY_PRINT_CARD_RECEIPT" || msg.type === "RESOLVE_BOOKING" ||
+      msg.type === "PAY_REVERSE" || msg.type === "PAY_REVERSE_CANCEL" || msg.type === "REVERSAL_ACK" || msg.type === "RESOLVE_REVERSAL" ||
       msg.type === "REQUEST_TERMINALS" ||
       msg.type === "PAYMENT_REQUEST" ||
       msg.type === "PAYMENT_CANCEL" ||
