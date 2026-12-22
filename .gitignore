@@ -38,3 +38,7 @@ modern/*.key
 tools/**/node_modules/
 !newtransactionhandling.md
 !IMPLEMENTATION_PLAN_payment_redesign.md
+
+# server config snippets deployed on .33
+!deploy-config/
+!deploy-config/**

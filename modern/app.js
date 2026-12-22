@@ -1,5 +1,5 @@
 const API = "modernapi.php";
-const APP_VERSION = "77";
+const APP_VERSION = "78";
 // Debug: update/refresh timing. Toggle in browser console: window.DEBUG_UPDATES=false
 window.DEBUG_UPDATES = true;
 function dbgU(...a) { if (window.DEBUG_UPDATES) console.log("[UPD]", new Date().toISOString(), ...a); }
@@ -823,12 +823,37 @@ async function doLogin() {
   }
   const res = await api("login", { userid, password, modus: 0, time: Math.floor(Date.now() / 1000), device_id: ensureDeviceId() });
   if (res.status === "YES") {
+    // a newer app version on the server: reload once (the session stays logged in), so logout/login is enough to update
+    if (await reloadIfNewVersion()) return;
     els.loginHint.textContent = "";
     resetClientState();
     await bootstrap();
     registerBrokerClient();
   } else {
     els.loginHint.textContent = "Login fehlgeschlagen";
+  }
+}
+
+/**
+ * Compare the running APP_VERSION with the app.js on the server (fetched past every cache). If the server has another
+ * version, reload the page once and return true. Guarded per version in sessionStorage, so a reload that still delivers
+ * the old file can never loop. Any error -> false (login continues normally).
+ */
+async function reloadIfNewVersion() {
+  try {
+    const res = await fetch("./app.js?nocache=" + Date.now(), { cache: "no-store" });
+    if (!res.ok) return false;
+    const m = (await res.text()).match(/const APP_VERSION = "([^"]+)"/);
+    const server = m ? m[1] : null;
+    if (!server || server === APP_VERSION) return false;
+    const key = "reloaded_for_version";
+    if (sessionStorage.getItem(key) === server) return false;
+    sessionStorage.setItem(key, server);
+    console.log(`[UPDATE] running ${APP_VERSION}, server has ${server}: reloading`);
+    location.reload();
+    return true;
+  } catch (_) {
+    return false;
   }
 }
 
