@@ -552,8 +552,9 @@ and a separate booking worker (serialised per payment, section 10) does:
   `POSTESTSESS` on the test instance; the login hook sends name and id, the broker never assumes `PHPSESSID`) and the fields
   `ids` (queue ids), `tableid`, `paymentid`, `declareready=0`,
   `host`, `tip`, `camefromordering`. These come from the payment request (persisted in the journal first).
-- `tip` = actually charged amount minus the bill total that the POS sent. No legacy parameter carries the card
-  amount, so the card amount is never written to the bill (existing behaviour).
+- `tip` = **always 0** (owner decision 2026-12-22, same as v1). The bill is booked for the bill amount only; a card
+  amount above the bill is accounted for separately by the owner. No legacy parameter carries the card amount, so the
+  card amount is never written to the bill (existing behaviour).
 - Success (`status OK`): persist `billid`, `ebonurl`, `ebonref`; state `BOOKED`; emit BOOKED to all POS clients
   (the originating POS updates the display e-bon, refreshes tables and opens the receipt choice).
 - No new legacy function is called for printing: `queueReceiptPrintJob(billid)` stays a separate step.
