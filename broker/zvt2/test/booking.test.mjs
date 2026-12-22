@@ -51,7 +51,7 @@ const pay = (p, o = {}) => {
 const booking = (p, paymentId, states, ms = 10000) => p.waitFor((m) => m.type === "PAY_STATE" && m.payment.paymentId === paymentId && states.includes(m.payment.booking.state), ms);
 const payCalls = () => stub.state.calls.filter((c) => c.cmd === "paydesk_pay");
 
-test("C-400 success: booked with the cashier's session, tip = charged - bill, e-bon returned", async () => {
+test("C-400 success: booked with the cashier's session, tip is ALWAYS 0 even when the card amount is above the bill, e-bon returned", async () => {
   await up();
   stub.state.sessions.add(`POSTESTSESS=${SESSION_ID}`);
   assert.equal(await postSession("POS-B1"), 200);
@@ -62,7 +62,7 @@ test("C-400 success: booked with the cashier's session, tip = charged - bill, e-
   assert.equal(done.msg.payment.booking.ebonRef, "ref-50001");
   const c = payCalls()[0];
   assert.equal(c.cookie, `POSTESTSESS=${SESSION_ID}`);
-  assert.equal(c.body.ids, "7001,7002"); assert.equal(c.body.tip, "4.30"); assert.equal(c.body.paymentid, 3); assert.equal(c.body.tableid, "12");
+  assert.equal(c.body.ids, "7001,7002"); assert.equal(c.body.tip, 0, "tip must always be 0 (owner decision)"); assert.equal(c.body.paymentid, 3); assert.equal(c.body.tableid, "12");
 });
 
 test("C-401/C-402 no or expired session: booking waits (PENDING) and runs when a session is announced", async () => {

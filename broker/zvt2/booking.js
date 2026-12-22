@@ -22,7 +22,6 @@ export class SessionRegistry {
   describe() { return [...this.m.entries()].map(([d, s]) => ({ deviceId: d, userId: s.userId, sessionName: s.sessionName, capturedAt: s.capturedAt })); }
 }
 
-const euro = (minor) => (minor / 100).toFixed(2);
 
 export class BookingWorker {
   constructor({ journal, sessions, apiUrl, timeoutMs = 30000, inflightMs = null, onChange = () => {}, log = () => {} }) {
@@ -84,16 +83,15 @@ export class BookingWorker {
     if (!chk.json) { this.log(`booking ${paymentId}: API not reachable (${chk.error || chk.http}), stays pending`); return; }
     if (chk.json.loggedIn !== true) { this.sessions.delete(p.pos_id); this.log(`booking ${paymentId}: session of ${p.pos_id} expired`); return; }
 
-    const att = p.attempts.find((a) => a.attempt_id === p.paid_attempt_id);
-    const charged = att?.outcome?.amountMinor ?? att?.amount_minor ?? p.bill_total_minor;
-    const tipMinor = Math.max(0, charged - p.bill_total_minor);
+    // Tip is ALWAYS 0 in the booking (owner decision 2026-12-22, same as v1): the bill is booked for the bill amount only;
+    // a card amount above the bill is accounted for separately by the owner. Never derive a tip from the card amount.
     if (!this._mv(paymentId, B.BOOKING_IN_PROGRESS, { expectFrom: B.BOOKING_PENDING, data: { byParty: "broker" } })) return;
 
     const r = await this._call("paydesk_pay", {
       ids: p.queue_ids.join(","), tableid: p.table_id ?? 0,
       paymentid: /^\d+$/.test(String(p.payment_method ?? "")) ? Number(p.payment_method) : (p.payment_method ?? 3),
       declareready: 0, host: p.host ? 1 : 0,
-      reservationid: "", guestinfo: "", intguestid: "", tip: tipMinor ? euro(tipMinor) : 0, camefromordering: 0
+      reservationid: "", guestinfo: "", intguestid: "", tip: 0, camefromordering: 0
     }, s);
     const j = r.json;
     if (j && j.status === "OK" && j.msg && j.msg.billid != null) {

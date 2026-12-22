@@ -68,7 +68,7 @@ try {
   check("I-400 payment = Kreditkarte (3)", row[1] === "3", `paymentid=${row[1]}`);
   check("I-400 bill user = cashier (8)", row[2] === "8", `userid=${row[2]}`);
   const tipBill = row[5] ? sql(`SELECT brutto FROM ordersprinter_bill WHERE id=${Number(row[5])}`) : "";
-  check("I-401 tip booked as legacy expects", row[5] !== "" && tipBill === "1.00", `billidoftip=${row[5]} tip bill brutto=${tipBill}`);
+  check("I-401 no tip bill: tip is always 0 (owner decision)", row[5] === "" && tipBill === "", `billidoftip=${row[5]} tip bill brutto=${tipBill}`);
   const qb = sql(`SELECT GROUP_CONCAT(DISTINCT COALESCE(billid,'null')) FROM ordersprinter_queue WHERE id IN (${ids.join(",")})`);
   check("I-400 queue items point to the bill", qb === String(bk.billId), `queue.billid=${qb}`);
 
