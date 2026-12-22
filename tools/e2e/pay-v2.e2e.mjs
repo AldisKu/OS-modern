@@ -181,24 +181,23 @@ try {
     await clearTable();
   }
 
-  // ---------------------------------------------------------------- E-520 hide never cancels; dialog returns on success
+  // ---------------------------------------------------------------- E-520 no "Ausblenden"; tap outside a running payment = Abbrechen
   {
     await newOrder(1);
     await reloadAndLogin();
-    mock.state.defaults.cardMode = "manual";
+    Object.assign(mock.state.defaults, { cardMode: "manual", onAbort: "cancel", abortReplyMs: 400 });
     await openPaydeskAndPay();
     await page.locator("#v2-send").click();
     await mockActive("waiting-card");
-    await page.locator("#v2-hide").click();
-    await modal.waitFor({ state: "hidden", timeout: 3000 });
-    await sleep(500);
-    check("E-520 hidden: mock got no abort", !mock.state.active?.abortSeen, "");
-    // backdrop tap on the re-opened dialog does not cancel either
-    presentCard();
-    await waitText(/Rechnung gebucht/, 20000);
-    check("E-521 dialog came back by itself at BOOKED", true, "");
-    await page.locator("#rc-ok").click();
-    check("E-521 no abort was ever sent", !mock.state.last?.abortSeen, JSON.stringify(mock.state.last?.result));
+    await page.locator("#v2-cancel").waitFor({ state: "visible", timeout: 10000 });
+    check("E-520 running dialog has no 'Ausblenden'", (await page.locator("#v2-hide").count()) === 0, "");
+    await page.mouse.click(5, 5);                                         // tap outside the dialog
+    await waitText(/abgebrochen/, 10000);
+    check("E-521 tap outside -> abort sent, dialog stays (retry screen)", mock.state.last?.abortSeen === true && await modal.isVisible() && await page.locator("#v2-send").isVisible(), JSON.stringify(mock.state.last?.result));
+    await page.locator("#v2-close").click();
+    await modal.waitFor({ state: "hidden", timeout: 5000 });
+    check("E-522 nothing charged, payment closed", jq("SELECT state FROM payments ORDER BY created_at DESC LIMIT 1")[0].state === "CLOSED" && unpaidOnTable() === 1, "");
+    await clearTable();
   }
 
   // ---------------------------------------------------------------- E-530 reload while the card is pending -> dialog restored
@@ -212,6 +211,9 @@ try {
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#v2-cancel").waitFor({ state: "visible", timeout: 15000 });
     check("E-530 after reload: running dialog restored", await page.locator("#v2-cancel").isVisible(), "");
+    await page.locator("#paydesk-screen").waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+    check("E-530b after reload: cashier screen of that table behind the dialog", await page.locator("#paydesk-screen").isVisible() &&
+      /D2|70/.test((await page.locator("#paydesk-table-label").textContent()) || ""), (await page.locator("#paydesk-table-label").textContent()) || "");
     presentCard();
     await waitText(/Rechnung gebucht/, 20000);
     await page.locator("#rc-ok").click();

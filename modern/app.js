@@ -1,5 +1,5 @@
 const API = "modernapi.php";
-const APP_VERSION = "76";
+const APP_VERSION = "77";
 // Debug: update/refresh timing. Toggle in browser console: window.DEBUG_UPDATES=false
 window.DEBUG_UPDATES = true;
 function dbgU(...a) { if (window.DEBUG_UPDATES) console.log("[UPD]", new Date().toISOString(), ...a); }
@@ -728,8 +728,8 @@ function bindModals() {
       if (e.target === modal) {
         modal.classList.add("hidden");
         if (modal === els.priceModal) state.priceEntry = null;
-        // payment v2: a tap outside only hides the dialog, the payment / Storno goes on
-        if (modal === els.confirmModal && els.confirmBody.querySelector(".v2pay")) v2Hide();
+        // payment v2: a tap outside a RUNNING payment = "Abbrechen" (owner decision 2026-12-22); otherwise it hides the dialog
+        if (modal === els.confirmModal && els.confirmBody.querySelector(".v2pay")) v2Backdrop();
         if (modal === els.confirmModal && els.confirmBody.querySelector(".v2rev") && v2.reversal) v2.reversal.hidden = true;
         if (modal === els.confirmModal && els.confirmBody.querySelector(".v2-list")) v2.listOpen = false;
       }
@@ -4836,6 +4836,18 @@ function v2ClosePayment() {
   v2Command("PAY_CLOSE", { paymentId: ctx.paymentId });
 }
 
+/** tap outside the payment dialog: while the terminal runs it is "Abbrechen" and the dialog stays open */
+function v2Backdrop() {
+  const ctx = v2.ctx;
+  const phase = ctx ? v2Phase(ctx) : null;
+  if (phase === "RUNNING" || phase === "CANCELLING") {
+    els.confirmModal.classList.remove("hidden");
+    if (phase === "RUNNING" && !ctx.pending) v2Cancel(); else v2Render();
+    return;
+  }
+  v2Hide();
+}
+
 /** the dialog goes away, the payment stays as it is (never a cancel) */
 function v2Hide() {
   // nothing sent yet: hiding the amount entry is the same as "Abbrechen"
@@ -4930,7 +4942,6 @@ function v2Render() {
     body = `${head}<div class="zvt-payment-amount">${amount}</div>${term}
       <div class="zvt-payment-status" id="zvt-payment-status">${escapeHtml(status)}</div>${stale}`;
     actions = `
-      <button class="ghost" id="v2-hide">Ausblenden</button>
       <button class="ghost" id="v2-cancel" ${busy || phase === "CANCELLING" ? "disabled" : ""}>${phase === "CANCELLING" ? "Abbruch läuft…" : "Abbrechen"}</button>`;
   } else if (phase === "UNRESOLVED") {
     body = `${head}<div class="zvt-payment-amount">${v2Euro(a ? a.amountMinor : null)}</div>${term}
@@ -4947,7 +4958,7 @@ function v2Render() {
       <div class="zvt-payment-amount">${v2Euro(a ? (a.outcome && a.outcome.amountMinor) || a.amountMinor : null)}</div>
       <div class="zvt-payment-status">Rechnung wird gebucht…</div>
       ${s.booking.error ? `<div class="v2-note">${escapeHtml(s.booking.error)}</div>` : ""}`;
-    actions = `<button class="ghost" id="v2-hide">Ausblenden</button>`;
+    actions = "";                                     // paid: nothing to cancel; a tap outside hides, the dialog returns at BOOKED
   } else if (phase === "BOOKING_PROBLEM") {
     const unknown = s.booking.state === "BOOKING_UNKNOWN";
     body = `${head}<div class="zvt-payment-success">✓ Zahlung erfolgreich</div>
@@ -5284,11 +5295,12 @@ function handlePayV2Message(m) {
       const current = v2.ctx && payments.find(p => p.paymentId === v2.ctx.paymentId);
       const pick = current || payments[0];
       if (pick) {
-        if (!v2.ctx || v2.ctx.paymentId !== pick.paymentId) v2.ctx = v2CtxFromSnapshot(pick, store[pick.paymentId]);
+        const restored = !v2.ctx || v2.ctx.paymentId !== pick.paymentId;
+        if (restored) v2.ctx = v2CtxFromSnapshot(pick, store[pick.paymentId]);
         v2.ctx.snapshot = pick;
         v2.ctx.created = true;
         v2ResendPending();
-        v2Render();
+        if (restored) v2RestoreToPaydesk(v2.ctx); else v2Render();
       } else if (v2.ctx && v2.ctx.created) {
         // not active any more (booked / closed meanwhile): fetch its final state
         v2ResendPending();
@@ -5431,6 +5443,29 @@ function v2CtxFromSnapshot(s, stored) {
     sideEffectsDone: !!(stored && stored.sideEffectsDone), receiptsDone: !!(stored && stored.receiptsDone),
     hidden: false, snapshot: s, text: ""
   };
+}
+
+/** table name for a table id from the room list (0 = To-Go) */
+function v2TableName(tableId) {
+  if (Number(tableId) === 0) return "To-Go";
+  for (const r of (state.rooms?.roomstables || [])) for (const t of (r.tables || [])) if (String(t.id) === String(tableId)) return t.name;
+  return null;
+}
+
+/**
+ * After a reload: open the cashier screen of the payment's table, then show the payment dialog on top
+ * (owner request 2026-12-22). Only from the start screen, so an order screen in use is never left; otherwise
+ * only the dialog is shown. Opening the cashier screen only reads the open items; it never pays anything.
+ */
+async function v2RestoreToPaydesk(ctx) {
+  const onStart = els.startScreen && !els.startScreen.classList.contains("hidden");
+  const name = v2TableName(ctx.tableId) || (ctx.tableName != null ? String(ctx.tableName) : null);
+  if (onStart && ctx.tableId != null && name && state.user) {
+    ctx.tableName = name;
+    try { await openPaydesk({ id: Number(ctx.tableId), name }); }
+    catch (e) { console.warn("v2 restore: opening the cashier screen failed", e); }
+  }
+  if (v2.ctx === ctx) { ctx.hidden = false; v2Render(); }
 }
 
 /** after a reconnect: resend the command that got no answer (same commandId -> stored result, no duplicate) */
