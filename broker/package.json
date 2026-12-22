@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.18.0",
+    "better-sqlite3": "13.2.0"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
