@@ -618,3 +618,30 @@ Mock: close-listener leak per operation fixed (test tool only).
 
 Left for S9 (needs the café / the owner): production read-only checks on `.33`, WebKit/iPad run of the E-tests, P-9xx
 acceptance with the real A960s (incl. `06 30`, `06 20` receipt fetch after a drop), rollout plan with v1 as rollback.
+
+### 2026-12-22: v2 deployed to PRODUCTION (.33) by owner's order, tested only against mock terminals so far
+
+- Backup before: `/home/ubuntu/backups/modern-before-v2-20261222-105353.tar.gz` (+ `.sha256`; copy on the Mac in `KIRO/prod-backups/`),
+  holds `/var/www/html/modern` incl. broker, receipts, config and the service file. Rollback in one command:
+  `sudo /home/ubuntu/backups/rollback-v2.sh` (stops broker, removes the Node 22 drop-in, restores files from the archive, starts Node 20 + v1).
+- Node 22.24.0 in `/opt/node-v22.24.0` (link `/opt/node22`), checksum verified. System Node 20.20.2 untouched. Only
+  `ordersprinter-broker.service` uses Node 22, through the drop-in `/etc/systemd/system/ordersprinter-broker.service.d/node22.conf`.
+- Deployed from branch `feature/payment-v2` (head after this entry): `modern/app.js` (APP_VERSION 76), `styles.css`, `modernapi.php`,
+  `broker/server.js`, `broker/zvt/{index,receipt-store}.js`, `broker/zvt2/*` (no tests), `broker/package.json` (+ better-sqlite3 13.2.0, installed with Node 22).
+- `modern/config.json`: `zvt.engine = "v2"` (previous file kept as `config.json.bak-pre-v2-*`). Print targets unchanged (LAN .32, print-all POS58MM@.10).
+- Log after restart: engine v2, journal `broker/payments-v2.sqlite` created (recovery clean), terminal-1 and terminal-2 READY,
+  terminal-3 (`192.168.0.106`, the Windows emulator) OFFLINE as before.
+- Not yet done in production: first real card payment, cancel, Storno (`06 30`) on a real A960, EOD with v2, `usetse=1` booking (TSE) check.
+  Old POS pages must reload to get app.js v76 (v1 pages get UPGRADE_REQUIRED on payment).
+
+### 2026-12-22: owner decisions after the first production tests
+
+- Tip in the booking is always 0 (fixed and deployed, `c860615`).
+- Amount on the terminal may not be lower than the bill (no partial card payments): confirmed.
+- "Bezahlt" on an unclear payment books the bill automatically: confirmed (same as paying by hand without terminal).
+- No extra lock in `modernapi.php` against paying the same items in cash / without terminal while a card payment runs:
+  owner decision, the card queue is enough. If it happens, the payment appears as BOOKING_FAILED in "Offene Kartenvorgänge".
+- "Manuell gebucht": every cashier may use it (current behaviour, no decision yet).
+- Terminal 3 (Windows emulator `192.168.0.106`) removed from the production registry; it comes back only if it is on during a scan.
+- Production tests done: normal payment, abort at terminal + retry, Storno on a real card. Open: abort from the iPad,
+  reload during payment, two POS / two terminals, end-of-day with v2.
