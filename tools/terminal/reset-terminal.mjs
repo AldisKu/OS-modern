@@ -70,5 +70,8 @@ while (Date.now() - t0 < 4 * 60 * 1000) {
   if (up) lastUp = Date.now();
   await sleep(1500);
 }
-if (!wentDown) say("terminal never went unreachable within 4 min: it probably restarted only the payment app, or did nothing");
-else if (!cameBack) say("terminal did NOT come back within 4 min (check it physically)");
+// exit codes: 0 restarted and back | 1 not idle, nothing sent | 2 usage | 3 NAK | 4 no ACK / unreachable | 5 never went down | 6 did not come back
+if (!wentDown) { say("terminal never went unreachable within 4 min: it probably restarted only the payment app, or did nothing"); process.exit(5); }
+if (!cameBack) { say("terminal did NOT come back within 4 min (check it physically)"); process.exit(6); }
+say("done: terminal restarted and reachable");
+process.exit(0);

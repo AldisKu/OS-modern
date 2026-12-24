@@ -1,0 +1,11 @@
+[Unit]
+Description=OrderSprinter morning routine: restart the card terminals, then the broker
+After=ordersprinter-broker.service mariadb.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3600
+ExecStart=/usr/local/sbin/ordersprinter-morning-reset
+# whatever happens to the script (crash, timeout, kill): the broker must run afterwards (no-op when it already does)
+ExecStopPost=-/bin/systemctl start --no-block ordersprinter-broker.service

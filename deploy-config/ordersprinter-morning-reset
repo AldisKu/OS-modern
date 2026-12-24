@@ -1,0 +1,104 @@
+#!/bin/bash
+# Morning routine (nightly timer, 05:00): restart BOTH card terminals (ZVT 06 18), then restart the broker.
+# Installed at /usr/local/sbin/ordersprinter-morning-reset (root, 755). Needs /usr/local/lib/ordersprinter/reset-terminal.mjs.
+#
+# Sequence (the broker is stopped while the terminals restart, so only ONE client ever talks to a terminal):
+#   1. wait until no card payment / Storno / booking call is running (max 30 min, else skip tonight)
+#   2. stop the broker                      -> frees the terminals' single ECR connection
+#   3. send 06 18 to every terminal in parallel and wait until each answers on TCP again
+#   4. start the broker                     -> registers both terminals on a fresh connection
+#   5. check that both terminals are READY in the broker (warning in the log if not)
+# The broker is ALWAYS started again: EXIT trap here + ExecStopPost in the unit.
+#   --dry-run : idle check and a dry run of the reset tool only; nothing is stopped or sent
+set -u
+SERVICE=ordersprinter-broker
+NODE=/opt/node22/bin/node
+TOOL=/usr/local/lib/ordersprinter/reset-terminal.mjs
+REG=/var/www/html/modern/broker/payment-terminals.json
+JOURNAL=/var/www/html/modern/broker/payments-v2.sqlite
+MAX_IDLE_WAIT_MIN=30
+DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
+log() { logger -t ordersprinter-morning-reset "$*"; echo "$(date '+%F %T') $*"; }
+
+exec 9>/run/ordersprinter-morning-reset.lock
+flock -n 9 || { log "already running, exit"; exit 0; }
+
+STOPPED=0
+finish() {
+  if [ "$STOPPED" = 1 ] && ! systemctl is-active --quiet $SERVICE; then log "SAFETY: starting $SERVICE again"; systemctl start $SERVICE; fi
+}
+trap finish EXIT
+trap 'log "interrupted"; exit 1' TERM INT
+
+busy_count() {
+  python3 - "$JOURNAL" <<'EOF'
+import sqlite3, sys
+try:
+    c = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=5)
+    final = "('SUCCESS','DECLINED','CANCELLED','FAILED')"
+    a = c.execute("select count(*) from attempts where state not in %s" % final).fetchone()[0]
+    r = c.execute("select count(*) from reversals where state not in %s" % final).fetchone()[0]
+    b = c.execute("select count(*) from bookings where state='BOOKING_IN_PROGRESS'").fetchone()[0]
+    print(a + r + b)
+except Exception:
+    print(999)
+EOF
+}
+
+IDS=$(python3 -c "import json;print(' '.join(t['id'] for t in json.load(open('$REG'))['terminals']))" 2>/dev/null)
+[ -n "$IDS" ] || { log "ERROR: no terminals found in $REG"; exit 1; }
+log "start (dry-run=$DRY), terminals: $IDS"
+
+waited=0
+while [ "$(busy_count)" != "0" ]; do
+  if [ $waited -ge $MAX_IDLE_WAIT_MIN ]; then log "skipped: still busy after $MAX_IDLE_WAIT_MIN min, nothing changed"; exit 0; fi
+  sleep 60; waited=$((waited + 1))
+done
+
+TMP=$(mktemp -d /run/morning-reset.XXXXXX)
+if [ $DRY = 1 ]; then
+  for id in $IDS; do $NODE $TOOL $id 2>&1 | sed "s/^/[$id] /"; done
+  rm -rf "$TMP"; log "dry run finished"; exit 0
+fi
+
+START=$(date '+%Y-%m-%d %H:%M:%S')
+log "idle (waited $waited min): stopping $SERVICE"
+systemctl stop $SERVICE; STOPPED=1; sleep 3
+
+for id in $IDS; do
+  ( $NODE $TOOL $id --yes > "$TMP/$id.log" 2>&1; echo $? > "$TMP/$id.rc" ) &
+done
+wait
+
+WARN=0
+for id in $IDS; do
+  rc=$(cat "$TMP/$id.rc" 2>/dev/null || echo 99)
+  sed "s/^/[$id] /" "$TMP/$id.log" | while read -r l; do logger -t ordersprinter-morning-reset "$l"; done
+  case $rc in
+    0) log "$id: restarted and reachable again" ;;
+    1) log "WARN $id: not idle / unresolved payment on it, NOT restarted"; WARN=1 ;;
+    3) log "WARN $id: terminal refused the command (NAK)"; WARN=1 ;;
+    4) log "WARN $id: no ACK / not reachable, NOT restarted"; WARN=1 ;;
+    5) log "WARN $id: acknowledged, but never went down"; WARN=1 ;;
+    6) log "WARN $id: restarted but did NOT come back within 4 min"; WARN=1 ;;
+    *) log "WARN $id: tool failed (rc=$rc)"; WARN=1 ;;
+  esac
+done
+rm -rf "$TMP"
+
+sleep 20                                    # let the payment app of the terminals finish starting
+log "starting $SERVICE"
+systemctl start $SERVICE; STOPPED=0
+sleep 15
+
+for id in $IDS; do
+  ok=0
+  for i in $(seq 1 20); do
+    if journalctl -u $SERVICE --since "$START" --no-pager 2>/dev/null | grep -q "\[$id\] state .* -> READY"; then ok=1; break; fi
+    sleep 12
+  done
+  if [ $ok = 1 ]; then log "$id: READY in the broker"; else log "WARN $id: not READY in the broker after 4 min (the broker keeps retrying every minute)"; WARN=1; fi
+done
+if systemctl is-active --quiet $SERVICE && ss -ltn | grep -q ':3077 '; then log "broker active, listening on :3077"; else log "ERROR: broker not healthy"; WARN=1; fi
+[ $WARN = 0 ] && log "morning routine OK" || log "morning routine finished WITH WARNINGS"
+exit $WARN
