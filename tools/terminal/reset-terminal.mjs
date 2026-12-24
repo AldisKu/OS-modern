@@ -57,21 +57,52 @@ if (result.nak != null) { say(`terminal answered NAK 0x${result.nak.toString(16)
 if (!result.acked) { say("no ACK: the terminal did not take the command"); process.exit(4); }
 say("command acknowledged. Watching the terminal (TCP", `${ip}:${port})...`);
 
-// ---- watch: down, then up again
+// ---- watch: down, then up again (TCP), then "I'm back" on the ZVT level (registration + status enquiry)
+//  The terminal shows its own countdown and needs about 1-2 minutes to restart. Rules:
+//   - the broker may only be started when the terminal answers on ZVT level, and never earlier than MIN_WAIT_S after the command
+//   - never wait longer than MAX_WAIT_S in total (then report, the broker retries every minute anyway)
+const MIN_WAIT_S = Number(process.env.RESET_MIN_WAIT_S || 180), MAX_WAIT_S = Number(process.env.RESET_MAX_WAIT_S || 600);
 const probe = () => new Promise((res) => {
   const s = net.createConnection({ host: ip, port }); const to = setTimeout(() => { s.destroy(); res(false); }, 1500);
   s.once("connect", () => { clearTimeout(to); s.destroy(); res(true); }); s.once("error", () => { clearTimeout(to); res(false); });
 });
-const t0 = Date.now(); let wentDown = null, cameBack = null, lastUp = null;
-while (Date.now() - t0 < 4 * 60 * 1000) {
+const elapsed = () => Math.round((Date.now() - t0) / 1000);
+const t0 = Date.now(); let wentDown = null, cameBack = null;
+
+// 1. down (the terminal counts down first, then restarts), 2. reachable again
+while (elapsed() < MAX_WAIT_S) {
   const up = await probe();
-  if (!up && !wentDown) { wentDown = Date.now(); say(`terminal DOWN after ${Math.round((wentDown - t0) / 1000)} s`); }
-  if (up && wentDown && !cameBack) { cameBack = Date.now(); say(`terminal reachable again after ${Math.round((cameBack - wentDown) / 1000)} s down`); break; }
-  if (up) lastUp = Date.now();
+  if (!up && !wentDown) { wentDown = Date.now(); say(`terminal DOWN after ${elapsed()} s`); }
+  if (up && wentDown) { cameBack = Date.now(); say(`terminal reachable again (TCP) after ${elapsed()} s, ${Math.round((cameBack - wentDown) / 1000)} s down`); break; }
+  if (!wentDown && elapsed() >= MIN_WAIT_S + 60) { say(`terminal never went down within ${elapsed()} s`); break; }
   await sleep(1500);
 }
-// exit codes: 0 restarted and back | 1 not idle, nothing sent | 2 usage | 3 NAK | 4 no ACK / unreachable | 5 never went down | 6 did not come back
-if (!wentDown) { say("terminal never went unreachable within 4 min: it probably restarted only the payment app, or did nothing"); process.exit(5); }
-if (!cameBack) { say("terminal did NOT come back within 4 min (check it physically)"); process.exit(6); }
-say("done: terminal restarted and reachable");
+
+// 3. "I'm back": ZVT registration + status enquiry must succeed and the terminal must be ready
+const cfgFile = BROKER.replace(/\/broker\/?$/, "") + "/config.json";
+const zc = (() => { try { return JSON.parse(fs.readFileSync(cfgFile, "utf8")).zvt || {}; } catch { return {}; } })();
+const { isTerminalReady } = await import(BROKER + "/zvt2/readiness.js");
+async function zvtReady() {
+  const l = new ZvtLink(ip, port, { password: zc.password || "000000", configByte: zc.configByte || 0x9a, currencyCode: 978, receiptParam1F04: zc.receiptParam1F04 ?? null,
+    connectTimeoutMs: 3000, registrationOpts: { includeCurrency: zc.registrationIncludeCurrency !== false, serviceByte: zc.registrationServiceByte ?? 0x01, tlvPermitPrint: zc.registrationTlvPermitPrint !== false }, log: () => {} });
+  try { await l.connect(); await l.register(); const st = await l.statusEnquiry(); return isTerminalReady(st) ? { ok: true } : { ok: false, why: "not ready (device state)" }; }
+  catch (e) { return { ok: false, why: e.message }; }
+  finally { l.close(); }
+}
+let ready = false, lastWhy = "";
+while (elapsed() < MAX_WAIT_S && (cameBack || elapsed() >= MIN_WAIT_S)) {
+  const r = await zvtReady();
+  if (r.ok) { ready = true; say(`terminal says "I'm back" (registered, status ready) after ${elapsed()} s`); break; }
+  lastWhy = r.why; await sleep(5000);
+}
+// 4. settle: never hand the terminal back earlier than MIN_WAIT_S after the command
+if (ready && elapsed() < MIN_WAIT_S) { say(`waiting until ${MIN_WAIT_S} s after the command (now ${elapsed()} s)`); await sleep((MIN_WAIT_S - elapsed()) * 1000); }
+if (ready) { const r = await zvtReady(); if (!r.ok) { ready = false; lastWhy = "not ready after the settle time: " + r.why; } }
+
+// exit codes: 0 restarted, back and ready | 1 not idle, nothing sent | 2 usage | 3 NAK | 4 no ACK / unreachable
+//             5 never went down (ready or not) | 6 did not come back (TCP) | 7 back on TCP but not ready on ZVT level
+if (!wentDown) { say(`WARN: never went unreachable; ZVT ready=${ready} ${lastWhy}`); process.exit(5); }
+if (!cameBack) { say("WARN: did NOT come back within " + MAX_WAIT_S + " s (check it physically)"); process.exit(6); }
+if (!ready) { say("WARN: reachable, but not ready on ZVT level: " + lastWhy); process.exit(7); }
+say(`done: terminal restarted and ready after ${elapsed()} s`);
 process.exit(0);

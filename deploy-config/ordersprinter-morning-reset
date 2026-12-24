@@ -5,7 +5,9 @@
 # Sequence (the broker is stopped while the terminals restart, so only ONE client ever talks to a terminal):
 #   1. wait until no card payment / Storno / booking call is running (max 30 min, else skip tonight)
 #   2. stop the broker                      -> frees the terminals' single ECR connection
-#   3. send 06 18 to every terminal in parallel and wait until each answers on TCP again
+#   3. send 06 18 to every terminal in parallel; per terminal: wait for DOWN, then reachable again, then "I'm back" on ZVT level
+#      (registration + status enquiry ready), and never hand it back earlier than 3 min after the command (the terminal counts
+#      down first and needs 1-2 min to restart); gives up after 10 min and reports a warning
 #   4. start the broker                     -> registers both terminals on a fresh connection
 #   5. check that both terminals are READY in the broker (warning in the log if not)
 # The broker is ALWAYS started again: EXIT trap here + ExecStopPost in the unit.
@@ -79,8 +81,9 @@ for id in $IDS; do
     1) log "WARN $id: not idle / unresolved payment on it, NOT restarted"; WARN=1 ;;
     3) log "WARN $id: terminal refused the command (NAK)"; WARN=1 ;;
     4) log "WARN $id: no ACK / not reachable, NOT restarted"; WARN=1 ;;
-    5) log "WARN $id: acknowledged, but never went down"; WARN=1 ;;
-    6) log "WARN $id: restarted but did NOT come back within 4 min"; WARN=1 ;;
+    5) log "WARN $id: acknowledged, but never went down (ready check see lines above)"; WARN=1 ;;
+    6) log "WARN $id: restarted but did NOT come back within 10 min"; WARN=1 ;;
+    7) log "WARN $id: back on the network but not ready on ZVT level"; WARN=1 ;;
     *) log "WARN $id: tool failed (rc=$rc)"; WARN=1 ;;
   esac
 done
