@@ -1,0 +1,47 @@
+#!/bin/bash
+# Restart ordersprinter-broker, but only when no card payment is in flight.
+# Installed at /usr/local/sbin/ordersprinter-broker-safe-restart, started nightly by ordersprinter-broker-restart.timer.
+#   --dry-run : only report whether it is idle now
+# Waits up to 60 minutes for an idle moment, then gives up (the broker keeps running; the next night tries again).
+# Idle = no running payment attempt, no running Storno, no booking call in progress (journal payments-v2.sqlite).
+# Not counted: terminals reserved for an unresolved payment and bookings waiting for a login. Both survive a restart.
+JOURNAL=/var/www/html/modern/broker/payments-v2.sqlite
+SERVICE=ordersprinter-broker
+MAX_WAIT_MIN=60
+log() { logger -t ordersprinter-broker-restart "$*"; echo "$(date '+%F %T') $*"; }
+
+busy_count() {
+  python3 - "$JOURNAL" <<'EOF'
+import sqlite3, sys
+try:
+    c = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=5)
+    final = "('SUCCESS','DECLINED','CANCELLED','FAILED')"
+    a = c.execute("select count(*) from attempts where state not in %s" % final).fetchone()[0]
+    r = c.execute("select count(*) from reversals where state not in %s" % final).fetchone()[0]
+    b = c.execute("select count(*) from bookings where state='BOOKING_IN_PROGRESS'").fetchone()[0]
+    print(a + r + b)
+except Exception as e:                      # journal missing or locked: treat as busy, never restart blindly
+    print(999)
+EOF
+}
+
+if [ "$1" = "--dry-run" ]; then
+  n=$(busy_count); echo "busy items: $n ($([ "$n" = 0 ] && echo idle || echo NOT idle))"; exit 0
+fi
+
+waited=0
+while [ "$(busy_count)" != "0" ]; do
+  if [ $waited -ge $MAX_WAIT_MIN ]; then log "skipped: still busy after $MAX_WAIT_MIN min, broker keeps running"; exit 0; fi
+  sleep 60; waited=$((waited + 1))
+done
+
+log "idle, restarting $SERVICE (waited $waited min)"
+systemctl restart $SERVICE
+sleep 20
+if systemctl is-active --quiet $SERVICE && ss -ltn | grep -q ':3077 '; then
+  log "OK: $SERVICE active and listening on :3077"
+else
+  log "ERROR: $SERVICE not healthy after restart, trying start once more"
+  systemctl start $SERVICE; sleep 15
+  if systemctl is-active --quiet $SERVICE && ss -ltn | grep -q ':3077 '; then log "OK after second start"; else log "ERROR: broker still down"; exit 1; fi
+fi

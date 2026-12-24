@@ -7,3 +7,9 @@
 | `ordersprinter-broker.service.d/wait-network-db.conf` | same directory | at boot, start the broker after the network and MariaDB |
 
 After changing a drop-in: `sudo systemctl daemon-reload` (+ restart the broker if ExecStart changed).
+| `ordersprinter-broker-safe-restart` | `/usr/local/sbin/` (755, root) | restarts the broker only when no card payment is in flight (waits up to 60 min); `--dry-run` reports idle state |
+| `ordersprinter-broker-restart.service` + `.timer` | `/etc/systemd/system/` (`systemctl enable --now ordersprinter-broker-restart.timer`) | runs the script every night at 04:30; result in `journalctl -t ordersprinter-broker-restart` |
+| `rollback-v2.sh` | `/home/ubuntu/backups/` | back to the backup files and engine v1 (on Node 22) |
+
+Node: only Node 22 (`/opt/node22`, linked as `/usr/local/bin/node`). The system package Node 20 was removed on 2026-12-24.
+A crashed broker is restarted by systemd (`Restart=always`); the nightly job only adds a clean restart.

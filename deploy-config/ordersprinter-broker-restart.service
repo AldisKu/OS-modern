@@ -1,0 +1,8 @@
+[Unit]
+Description=OrderSprinter broker: restart when no card payment is running
+After=ordersprinter-broker.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=4200
+ExecStart=/usr/local/sbin/ordersprinter-broker-safe-restart
